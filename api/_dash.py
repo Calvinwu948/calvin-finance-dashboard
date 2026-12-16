@@ -15,12 +15,14 @@ import argparse, json, os, random, re, sys, threading, time, urllib.error, urlli
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from calendar import monthrange
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 BASE = "https://rest.budgetbakers.com/wallet/v1/api/"
 TRANSFER_CAT = "5c5c4e21-00c8-8000-8000-000000000000"
 # Record penyesuaian nilai aset (snapshot bulanan): dihitung di net worth, tapi bukan pemasukan/pengeluaran
 ADJ_CATS = {"Kenaikan nilai aset", "Penurunan nilai aset"}
+FETCH_FROM = date(2025, 9, 1)  # data Wallet mulai Okt 2025, tidak perlu tarik lebih jauh
+STORAGE = False  # diisi api/index.py kalau database tersambung
 SAVINGS_START = (2026, 12)  # Month Wallet tracking began
 NEED = {"need", "needs", "kebutuhan", "需要", "必需"}
 WANT = {"want", "wants", "keinginan", "想要"}
@@ -42,9 +44,9 @@ def fetch(path, token, extra=None):
                 if e.code in (409, 429):  # sync awal / rate limit: tunggu lalu ulang
                     time.sleep(5 if e.code == 409 else 30)
                     continue
-                sys.exit(f"HTTP {e.code} on /{path}: {e.read()[:200].decode(errors='ignore')}")
+                raise RuntimeError(f"HTTP {e.code} on /{path}: {e.read()[:200].decode(errors='ignore')}")
         else:
-            sys.exit(f"Failed to fetch /{path} after several attempts.")
+            raise RuntimeError(f"Failed to fetch /{path} after several attempts.")
         items = d.get(path)
         if items is None:
             items = next((v for v in d.values() if isinstance(v, list)), [])
@@ -76,7 +78,7 @@ def fetch_records(token):
         for r in new: seen.add(r.get("id"))
         out += new
         empty = empty + 1 if not new else 0
-        if empty >= 2: break
+        if empty >= 2 or start <= FETCH_FROM: break
         end = start
     return out
 
@@ -155,7 +157,8 @@ def plan_data(R, accounts, now):
     budgets.sort(key=lambda b: (-(b["spent"] / b["limit"] if b["limit"] > 0 else 0), -b["spent"]))
 
     leaks = []
-    past = sorted({mk(r) for r in ex if cur - 3 <= mk(r) < cur})
+    first_full = SAVINGS_START[0] * 12 + SAVINGS_START[1]
+    past = sorted({mk(r) for r in ex if max(cur - 3, first_full) <= mk(r) < cur})
     for c, v in spent.items():
         if past:
             avg = sum(-r["v"] for r in ex if r["cat"] == c and mk(r) in past) / len(past)
@@ -180,7 +183,7 @@ def plan_data(R, accounts, now):
             per = left / months if months > 0 else left
         targets.append(dict(name=t["name"], amount=t["amount"], have=have, per=per,
                             deadline=t.get("deadline", ""), missing=[n for n in t.get("accounts", []) if n not in bal]))
-    return dict(budgets=budgets, leaks=leaks[:6], targets=targets, history=len(past))
+    return dict(budgets=budgets, leaks=leaks[:6], targets=targets, history=len(past), raw=plan, storage=STORAGE)
 
 
 # ---------- hitung ----------
@@ -188,6 +191,7 @@ def build(accs, cats, recs, tz):
     off = timedelta(hours=tz)
     now = datetime.now(timezone.utc).replace(tzinfo=None) + off
     cmap = {c["id"]: c.get("name", "?") for c in cats}
+    kmap = {c["id"]: str(c.get("cardinality") or "").lower() for c in cats}  # need / want / must dari kategori
     cur = Counter(a.get("currencyCode") or "IDR" for a in accs).most_common(1)[0][0]
     use = {a["id"]: a for a in accs if not a.get("archived") and not a.get("excludeFromStats")
            and (a.get("currencyCode") or cur) == cur}
@@ -204,6 +208,9 @@ def build(accs, cats, recs, tz):
         cname = cmap.get(cid) or cobj.get("name")
         tr = bool(r.get("transfer")) or cid == TRANSFER_CAT or cname in ADJ_CATS
         labs = {(l.get("name") or "").lower() for l in (r.get("labels") or [])}
+        card = kmap.get(cid) or str(cobj.get("cardinality") or "").lower()
+        if card in ("need", "must"): labs.add("need")
+        elif card == "want": labs.add("want")
         R.append(dict(id=r.get("id") or f"{r['accountId']}:{r['recordDate']}:{v}", v=v, d=d, tr=tr,
                       acc=r["accountId"], cat=cmap.get(cid) or cobj.get("name") or "Uncategorized",
                       who=r.get("counterParty") or r.get("note") or cmap.get(cid, "?"),
@@ -474,6 +481,7 @@ svg{display:block;width:100%;height:auto;overflow:visible}
 .empty,.load{color:var(--tx2);padding:40px 0;text-align:center}
 .err{max-width:560px;margin:60px auto}.err h2{color:var(--tx);font-size:19px}.err p{color:var(--tx2);margin:8px 0}.err code{background:var(--segbg);padding:2px 7px;border-radius:6px;font-size:13px}
 .errnote{padding:12px 16px;margin:0 0 14px;border-radius:12px;background:rgba(255,55,95,.12);color:var(--neg);font-size:13px;overflow-wrap:anywhere}
+.pm input{font:inherit;color:var(--tx);background:var(--segbg);border:1px solid var(--sep);border-radius:10px;padding:8px 10px;min-width:0;width:100%}.pm h2{margin:16px 0 10px}.pr{display:grid;grid-template-columns:1fr 150px;gap:10px;align-items:center;margin-bottom:8px}.pm label{display:inline-flex;gap:6px;align-items:center;margin:4px 12px 4px 0;font-size:14px}.pm label input{width:auto}
 #tip{position:fixed;left:0;top:0;pointer-events:none;z-index:60;padding:9px 13px;border-radius:14px;background:var(--tipbg);backdrop-filter:blur(26px) saturate(190%);-webkit-backdrop-filter:blur(26px) saturate(190%);border:1px solid var(--cardb);box-shadow:0 14px 36px rgba(0,0,0,.2);font-size:13px;opacity:0;transition:opacity .12s;transform:translate(-50%,-112%);white-space:nowrap}
 #tip small{display:block;color:var(--tx2);font-size:12px}#tip b{display:block;font-weight:600;font-size:14px}
 @media(max-width:560px){#upd{display:none}}
@@ -481,7 +489,7 @@ svg{display:block;width:100%;height:auto;overflow:visible}
 @media(prefers-reduced-motion:reduce){.draw,.fade{animation:none;stroke-dashoffset:0;opacity:1}.ib.spin svg{animation:none}}
 </style></head><body>
 <div class="mesh"></div>
-<div class="bar"><div class="in"><b>Finance</b><div style="display:flex;align-items:center;gap:12px"><span id="upd"></span><button class="ib" id="hd"></button><button class="ib" id="rf" aria-label="Refresh data from Wallet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>Refresh</button></div></div></div>
+<div class="bar"><div class="in"><b>Finance</b><div style="display:flex;align-items:center;gap:12px"><span id="upd"></span><button class="ib" id="hd"></button><a class="ib" id="lo" href="/logout" style="display:none;text-decoration:none">Logout</a><button class="ib" id="rf" aria-label="Refresh data from Wallet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>Refresh</button></div></div></div>
 <main class="in"><div id="app"><div class="load">Loading Wallet data…</div></div></main>
 <div id="tip"></div>
 <script>
@@ -517,14 +525,13 @@ function bars(){const m=D.monthly,W=640,H=260,L=6,R=50,T=14,B=30,gw=(W-L-R)/m.le
  return rr(x.inc,'bi',c-bw-2)+rr(x.exp,'be',c+2)+`<text class="ax" x="${c}" y="${H-8}" text-anchor="middle">${x.l}</text>`+hit(c-gw/2,gw,H,`<small>${x.l} · savings rate ${rt}</small><b class="up">Income ${idr(x.inc)}</b><b class="dn">Expenses ${idr(x.exp)}</b>`)}).join('')}</svg>
  <div class="sub" style="font-size:13px"><span><b class="up">●</b> Income</span><span><b class="dn">●</b> Expenses</span></div>`}
 
-function cumul(){const W=460,H=250,L=6,R=48,T=14,B=28,n=D.days,pr=D.prevCum,cu=D.cum,mx=Math.max(...pr,...cu,D.proj,1)*1.1,x=i=>L+i*(W-L-R)/(n-1),y=v=>T+(1-v/mx)*(H-T-B),bot=H-B,pl=a=>a.map((v,i)=>`${i?'L':'M'}${x(i)} ${y(v)}`).join(''),last=cu.length-1,st=(W-L-R)/(n-1);
+function cumul(){const W=460,H=250,L=6,R=48,T=14,B=28,n=D.days,pr=D.prevCum,cu=D.cum,mx=Math.max(...pr,...cu,1)*1.1,x=i=>L+i*(W-L-R)/(n-1),y=v=>T+(1-v/mx)*(H-T-B),bot=H-B,pl=a=>a.map((v,i)=>`${i?'L':'M'}${x(i)} ${y(v)}`).join(''),last=cu.length-1,st=(W-L-R)/(n-1);
  return `<svg viewBox="0 0 ${W} ${H}" class="ch"><defs><linearGradient id="cf" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FF375F" stop-opacity=".25"/><stop offset="1" stop-color="#FF375F" stop-opacity="0"/></linearGradient></defs>${grid(0,mx,y,L,W-R+4,W-R+10)}
  <path d="${pl(pr)}" fill="none" stroke="var(--tx3)" stroke-width="2" stroke-linecap="round"/><path class="fade" d="${pl(cu)}L${x(last)} ${bot}L${x(0)} ${bot}Z" fill="url(#cf)"/><path class="draw" pathLength="1" d="${pl(cu)}" fill="none" stroke="#FF375F" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
- <path d="M${x(last)} ${y(cu[last])}L${x(n-1)} ${y(D.proj)}" stroke="#FF375F" stroke-dasharray="1 7" stroke-width="3" stroke-linecap="round" opacity=".7"/><circle cx="${x(n-1)}" cy="${y(D.proj)}" r="4" fill="none" stroke="#FF375F" stroke-width="2" opacity=".7"/>
  <line class="xl" y1="${T}" y2="${bot}"/><circle class="xd" r="5.5" style="stroke:#FF375F"/><circle cx="${x(last)}" cy="${y(cu[last])}" r="5" fill="#fff" stroke="#FF375F" stroke-width="3"/>
  <text class="ax" x="${L}" y="${H-8}">1</text><text class="ax" x="${W-R}" y="${H-8}" text-anchor="end">${n}</text>
  ${cu.map((v,i)=>hit(x(i)-st/2,st,H,`<small>Day ${i+1}</small><b>${idr(v)}</b>${pr[i]!=null?`<small>Last month ${idr(pr[i])}</small>`:''}`,x(i),y(v))).join('')}</svg>
- <div class="sub" style="font-size:13px;margin-top:2px"><span><b class="dn">●</b> This month</span><span style="color:var(--tx3)">━</span><span>Last month</span><span>┅ Forecast</span></div>`}
+ <div class="sub" style="font-size:13px;margin-top:2px"><span><b class="dn">●</b> This month</span><span style="color:var(--tx3)">━</span><span>Last month</span></div>`}
 
 function ring(r){const R=58,C=2*Math.PI*R,p=r==null?0:Math.max(0,Math.min(1,r)),tx=80+R*Math.cos(SAVINGS_TARGET*2*Math.PI-Math.PI/2),ty=80+R*Math.sin(SAVINGS_TARGET*2*Math.PI-Math.PI/2);
  return `<svg viewBox="0 0 160 160" role="img" aria-label="Savings rate ${r==null?'not available':Math.round(r*100)+' percent'}, 80 percent target" style="max-width:176px;margin:2px auto 0"><circle cx="80" cy="80" r="${R}" fill="none" stroke="var(--track)" stroke-width="14"/><circle cx="80" cy="80" r="${R}" fill="none" stroke="${savingsColor(r)}" stroke-width="14" stroke-linecap="round" stroke-dasharray="${p*C} ${C}" transform="rotate(-90 80 80)" class="draw" pathLength="${C}" style="stroke-dasharray:${p*C} ${C};stroke-dashoffset:0;animation:none"/><circle cx="${tx}" cy="${ty}" r="4.5" fill="var(--bg)" stroke="var(--tx2)" stroke-width="2"/><text x="80" y="87" text-anchor="middle" style="fill:var(--tx);font-size:33px;font-weight:700;letter-spacing:-.03em">${r==null?'–':Math.round(r*100)+'%'}</text><text x="80" y="105" text-anchor="middle" class="dc2">80% TARGET</text></svg>`}
@@ -537,10 +544,10 @@ function selectRate(i){if(!D||!D.rates[i])return;SR_SELECTED=i;renderSavings()}
 const meter=(p,c)=>`<div class="bartr" style="margin:6px 0 14px"><u style="width:${Math.min(p,1)*100}%;background:${c}"></u></div>`;
 const line=(a,b)=>`<div style="display:flex;justify-content:space-between;gap:10px"><span>${a}</span><b>${b}</b></div>`;
 function planMarkup(){const P=D.plan,
- bud=P.budgets.map(b=>{if(!b.limit)return line(esc(b.name),idr(b.spent)+' <small>no limit</small>')+meter(0,'var(--track)');const p=b.spent/b.limit,st=p>1?['Over limit','#DC2626']:p>b.pace+.1?['Too fast','#F59E0B']:['On track','#16A34A'];return line(esc(b.name),`${idr(b.spent)} / ${idr(b.limit)}`)+`<small style="color:${st[1]}">${st[0]}, ${pc(p)} used</small>`+meter(p,st[1])}).join('')||'<p class="empty">Set limits in budget.json, then Refresh.</p>',
+ bud=P.budgets.map(b=>{if(!b.limit)return line(esc(b.name),idr(b.spent)+' <small>no limit</small>')+meter(0,'var(--track)');const p=b.spent/b.limit,st=p>1?['Over limit','#DC2626']:p>b.pace+.1?['Too fast','#F59E0B']:['On track','#16A34A'];return line(esc(b.name),`${idr(b.spent)} / ${idr(b.limit)}`)+`<small style="color:${st[1]}">${st[0]}, ${pc(p)} used</small>`+meter(p,st[1])}).join('')||'<p class="empty">Tap Edit to set monthly limits.</p>',
  leak=P.leaks.map(l=>line(esc(l.name),idr(l.v))+`<p style="color:var(--tx2);font-size:13px;margin-bottom:12px">${esc(l.why)}</p>`).join('')||`<p class="empty">${P.history?'No leaks detected this month.':'No repeated small purchases. Pace comparison starts once there is a previous month.'}</p>`,
- tg=P.targets.map(t=>line(esc(t.name),`${idr(t.have)} / ${idr(t.amount)}`)+`<small>${pc(t.have/t.amount)}${t.per!=null?`, save ${idr(t.per)} per month until ${esc(t.deadline)}`:''}${t.missing.length?', account not found: '+esc(t.missing.join(', ')):''}</small>`+meter(t.have/t.amount,'#0A84FF')).join('')||'<p class="empty">Add a target amount in budget.json, then Refresh.</p>';
- return `<section class="g s6"><h2>Budget control, this month</h2>${bud}</section><section class="g s6"><h2>Spending leaks</h2>${leak}</section><section class="g s12"><h2>Targets</h2>${tg}</section>`}
+ tg=P.targets.map(t=>line(esc(t.name),`${idr(t.have)} / ${idr(t.amount)}`)+`<small>${pc(t.have/t.amount)}${t.per!=null?`, save ${idr(t.per)} per month until ${esc(t.deadline)}`:''}${t.missing.length?', account not found: '+esc(t.missing.join(', ')):''}</small>`+meter(t.have/t.amount,'#0A84FF')).join('')||'<p class="empty">Tap Edit to add a target.</p>';
+ return `<section class="g s6"><div class="top"><h2>Budget control, this month</h2><button class="ib" data-edit>Edit</button></div>${bud}</section><section class="g s6"><h2>Spending leaks</h2>${leak}</section><section class="g s12"><div class="top"><h2>Targets</h2><button class="ib" data-edit>Edit</button></div>${tg}</section>`}
 
 function render(){
  const dlt=D.total-D.prevTotal,dp=D.prevTotal?dlt/Math.abs(D.prevTotal):0,
@@ -557,7 +564,7 @@ function render(){
  <div class="sub" style="margin-top:16px">${kinds.map(k=>`<span class="chip">${esc(k.name)} ${pc(k.value/D.total)}</span>`).join('')}</div></section>
 <section class="g s6"><h2>Expense breakdown · this month</h2>${D.cats.length?donut(topN(D.cats.map(c=>({name:c.name,value:c.v})),6),[sh(D.exp),'this month']):'<p class="empty">No expenses this month.</p>'}</section>
 <section class="g s7"><h2>Income and expenses · 12 months</h2>${bars()}</section>
-<section class="g s5"><h2>Cumulative expenses</h2>${cumul()}<div class="mini"><span>Daily average</span><b>${idr(D.avg)}</b><span>Month-end forecast</span><b>${idr(D.proj)}</b></div></section>
+<section class="g s5"><h2>Cumulative expenses</h2>${cumul()}<div class="mini"><span>Daily average</span><b>${idr(D.avg)}</b></div></section>
 <section class="g s6"><h2>Categories vs. last month</h2>${cats.map(c=>{const d=c.v-c.p;return `<div class="row"><span>${esc(c.name)}</span><div class="bartr"><u style="width:${c.v/cm*100}%"></u></div><span style="text-align:right">${sh(c.v)}<small class="${d>0?'dn':'up'}">${d>0?'+':'−'}${HIDE?(c.p?pc(Math.abs(d)/c.p):'new'):sh(Math.abs(d))}</small></span></div>`}).join('')||'<p class="empty">No data available.</p>'}</section>
 <section class="g s6"><h2>Largest expenses · this month</h2>${D.tops.map(t=>`<div class="tx"><span>${esc(t.d)}</span><div>${esc(t.n)}<p>${esc(t.c)}</p></div><b>${idr(t.v)}</b></div>`).join('')||'<p class="empty">No transactions this month.</p>'}</section>
 <section class="g s6"><h2>${D.needwant?'Needs and wants':'Top merchants'}</h2>${D.needwant?`<div class="nw"><u style="width:${nwv('need')/nwt*100}%;background:#0A84FF"></u><u style="width:${nwv('want')/nwt*100}%;background:#FF9F0A"></u><u style="width:${nwv('other')/nwt*100}%;background:var(--track)"></u></div><ul class="leg">${[['Needs','need','#0A84FF'],['Wants','want','#FF9F0A'],['Unlabeled','other','#8E8E93']].map(([a,k,c])=>`<li><i style="background:${c}"></i><span>${a}</span><b>${pc(nwv(k)/nwt)}</b><em>${sh(nwv(k))}</em></li>`).join('')}</ul>`:`<ul class="leg">${D.who.map((w,i)=>`<li><i style="background:${PAL[i]}"></i><span>${esc(w.name)}</span><b></b><em>${sh(w.value)}</em></li>`).join('')}</ul>`}</section>
@@ -602,6 +609,24 @@ document.addEventListener('focusin',e=>{const n=e.target.closest&&e.target.close
 document.addEventListener('keydown',e=>{if(e.key!=='Enter'&&e.key!==' ')return;const n=e.target.closest&&e.target.closest('[data-nw-index]');if(n){e.preventDefault();selectNW(+n.dataset.nwIndex)}});
 document.addEventListener('click',e=>{const r=e.target.closest&&e.target.closest('[data-rate-index]');if(r)selectRate(+r.dataset.rateIndex)});
 document.addEventListener('keydown',e=>{if(e.key!=='Enter'&&e.key!==' ')return;const r=e.target.closest&&e.target.closest('[data-rate-index]');if(r){e.preventDefault();selectRate(+r.dataset.rateIndex)}});
+if(!/^(localhost|127\.)/.test(location.hostname))$('#lo').style.display='';
+let PL=null;
+const num=v=>Math.max(0,Math.round(+String(v).replace(/[^0-9]/g,'')||0));
+function readPlan(){const b={};document.querySelectorAll('#pm [data-b]').forEach(i=>{b[i.dataset.b]=num(i.value)});PL.b=b;
+ PL.t=[...document.querySelectorAll('#pm [data-t]')].map(el=>({name:el.querySelector('[data-f=name]').value.trim(),amount:num(el.querySelector('[data-f=amount]').value),deadline:el.querySelector('[data-f=deadline]').value,accounts:[...el.querySelectorAll('[data-a]:checked')].map(c=>c.dataset.a)}))}
+function planModal(){const names=[...new Set([...Object.keys(PL.b),...D.expenseCategories])];let m=$('#pm');if(!m){m=document.createElement('div');m.id='pm';m.className='pm';document.body.appendChild(m)}
+ m.style.cssText='position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.55);overflow:auto;padding:max(16px,env(safe-area-inset-top)) 12px';
+ m.innerHTML=`<div class="g" style="max-width:640px;margin:0 auto;background:var(--bg)"><div class="top"><h2>Monthly limits and targets</h2></div>${D.plan.storage?'':'<p class="errnote">Database is not connected yet, so changes cannot be saved.</p>'}
+ <p style="color:var(--tx2);font-size:13px">Limits in Rupiah, digits only. Leave empty for no limit.</p><h2>Limits per month</h2>${names.map(n=>`<div class="pr"><span>${esc(n)}</span><input inputmode="numeric" data-b="${esc(n)}" value="${PL.b[n]||''}"></div>`).join('')}
+ <h2>Targets</h2>${PL.t.map((t,i)=>`<div data-t="${i}" style="border-top:.5px solid var(--sep);padding-top:12px;margin-top:12px"><div class="pr"><input data-f="name" placeholder="Target name" value="${esc(t.name||'')}"><input data-f="amount" inputmode="numeric" placeholder="Amount" value="${t.amount||''}"></div><div class="pr"><input data-f="deadline" type="month" value="${esc(t.deadline||'')}"><button class="ib" data-del="${i}">Remove</button></div><div style="color:var(--tx2);font-size:13px;margin-bottom:4px">Accounts counted:</div>${D.accounts.map(a=>`<label><input type="checkbox" data-a="${esc(a.name)}" ${(t.accounts||[]).includes(a.name)?'checked':''}>${esc(a.name)}</label>`).join('')}</div>`).join('')}
+ <p style="margin-top:12px"><button class="ib" id="padd">+ Add target</button></p><p id="perr" style="color:var(--neg);font-size:13px;margin-top:10px"></p>
+ <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px"><button class="ib" id="pcancel">Cancel</button><button class="ib" id="psave" ${D.plan.storage?'':'disabled'} style="background:#0A84FF;color:#fff">Save</button></div></div>`}
+async function savePlan(){readPlan();const b=$('#psave');b.disabled=true;try{const r=await fetch('/api/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({budgets:PL.b,targets:PL.t.filter(t=>t.name&&t.amount>0)})});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);$('#pm').remove();await load(false)}catch(e){$('#perr').textContent='Failed to save: '+e.message;b.disabled=false}}
+document.addEventListener('click',e=>{const t=e.target.closest&&e.target.closest('button');if(!t)return;
+ if(t.hasAttribute('data-edit')){const r=D.plan.raw;PL={b:{...r.budgets},t:JSON.parse(JSON.stringify(r.targets||[]))};planModal()}
+ else if(t.id==='padd'){readPlan();PL.t.push({name:'',amount:0,deadline:'',accounts:[]});planModal()}
+ else if(t.dataset.del!==undefined){readPlan();PL.t.splice(+t.dataset.del,1);planModal()}
+ else if(t.id==='pcancel')$('#pm').remove();else if(t.id==='psave')savePlan()});
 load(false);
 </script></body></html>
 '''
