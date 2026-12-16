@@ -125,6 +125,7 @@ DEFAULT_PLAN = {
     "_cara_isi": "Isi limit bulanan (Rupiah, tanpa titik). 0 = belum diatur. '休假' menghitung semua '休假·...'. Simpan, lalu klik Refresh.",
     "budgets": {k: 0 for k in ["外出就餐", "非必需食品", "饮用水", "请客", "护肤与个护", "洗衣", "日用品", "话费",
                                "学费", "学习用品", "家用汇款", "游戏比赛", "休假", "服装鞋履", "数码电器"]},
+    "pots": [{"name": n, "accounts": [], "cash": []} for n in ["Dana darurat", "Liquid harian", "Investasi"]],
     "targets": [{"name": "Dana darurat", "amount": 0, "accounts": ["SeaBank"], "deadline": "2027-12"}],
 }
 
@@ -175,15 +176,23 @@ def plan_data(R, accounts, now):
     for t in plan.get("targets", []):
         if t.get("amount", 0) <= 0:
             continue
-        have = sum(bal.get(n, 0) for n in t.get("accounts", []))
+        have = sum(bal.values()) if "*" in t.get("accounts", []) else sum(bal.get(n, 0) for n in t.get("accounts", []))
         left, per = max(t["amount"] - have, 0), None
         if t.get("deadline"):
             y, m = map(int, t["deadline"].split("-")[:2])
             months = y * 12 + m - cur
             per = left / months if months > 0 else left
         targets.append(dict(name=t["name"], amount=t["amount"], have=have, per=per,
-                            deadline=t.get("deadline", ""), missing=[n for n in t.get("accounts", []) if n not in bal]))
-    return dict(budgets=budgets, leaks=leaks[:6], targets=targets, history=len(past), raw=plan, storage=STORAGE)
+                            deadline=t.get("deadline", ""), missing=[n for n in t.get("accounts", []) if n != "*" and n not in bal]))
+    used, pots = set(), []
+    for p in plan.get("pots", []):
+        ac = [n for n in p.get("accounts", []) if n in bal and n not in used]
+        used.update(ac)
+        ca = [n for n in p.get("cash", []) if n in ac]
+        pots.append(dict(name=p["name"], value=sum(bal[n] for n in ac), cash=sum(bal[n] for n in ca),
+                         has_cash=bool(ca), accounts=ac))
+    unassigned = sum(v for n, v in bal.items() if n not in used)
+    return dict(pots=pots, unassigned=unassigned, budgets=budgets, leaks=leaks[:6], targets=targets, history=len(past), raw=plan, storage=STORAGE)
 
 
 # ---------- hitung ----------
@@ -543,11 +552,15 @@ function selectRate(i){if(!D||!D.rates[i])return;SR_SELECTED=i;renderSavings()}
 
 const meter=(p,c)=>`<div class="bartr" style="margin:6px 0 14px"><u style="width:${Math.min(p,1)*100}%;background:${c}"></u></div>`;
 const line=(a,b)=>`<div style="display:flex;justify-content:space-between;gap:10px"><span>${a}</span><b>${b}</b></div>`;
+function potsH(P){const tot=D.total||1,col=['#0A84FF','#34C759','#FF9F0A','#BF5AF2','#5AC8FA','#FF375F'],hd='<div class="top"><h2>Asset pots</h2><button class="ib" data-edit>Edit</button></div>';
+ if(!P.pots.some(p=>p.accounts.length))return `<section class="g s12">${hd}<p class="empty">Tap Edit to split your assets into pots: emergency fund, daily cash, investing.</p></section>`;
+ const ps=P.pots.concat(P.unassigned>0?[{name:'Unassigned',value:P.unassigned,cash:0,has_cash:false,accounts:[]}]:[]);
+ return `<section class="g s12">${hd}<div style="display:flex;gap:3px;height:16px;margin-bottom:18px">${ps.map((p,i)=>`<u style="width:${Math.max(p.value,0)/tot*100}%;background:${col[i%6]};border-radius:6px"></u>`).join('')}</div>${ps.map((p,i)=>line(`<span style="color:${col[i%6]}">●</span> ${esc(p.name)}`,`${idr(p.value)} · ${pc(p.value/tot)}`)+`<p style="color:var(--tx2);font-size:13px;margin:2px 0 14px">${esc(p.accounts.join(', ')||'No accounts')}${p.has_cash?` · Cash ready ${idr(p.cash)} · Invested ${idr(p.value-p.cash)}`:''}</p>`).join('')}</section>`}
 function planMarkup(){const P=D.plan,
  bud=P.budgets.map(b=>{if(!b.limit)return line(esc(b.name),idr(b.spent)+' <small>no limit</small>')+meter(0,'var(--track)');const p=b.spent/b.limit,st=p>1?['Over limit','#DC2626']:p>b.pace+.1?['Too fast','#F59E0B']:['On track','#16A34A'];return line(esc(b.name),`${idr(b.spent)} / ${idr(b.limit)}`)+`<small style="color:${st[1]}">${st[0]}, ${pc(p)} used</small>`+meter(p,st[1])}).join('')||'<p class="empty">Tap Edit to set monthly limits.</p>',
  leak=P.leaks.map(l=>line(esc(l.name),idr(l.v))+`<p style="color:var(--tx2);font-size:13px;margin-bottom:12px">${esc(l.why)}</p>`).join('')||`<p class="empty">${P.history?'No leaks detected this month.':'No repeated small purchases. Pace comparison starts once there is a previous month.'}</p>`,
  tg=P.targets.map(t=>line(esc(t.name),`${idr(t.have)} / ${idr(t.amount)}`)+`<small>${pc(t.have/t.amount)}${t.per!=null?`, save ${idr(t.per)} per month until ${esc(t.deadline)}`:''}${t.missing.length?', account not found: '+esc(t.missing.join(', ')):''}</small>`+meter(t.have/t.amount,'#0A84FF')).join('')||'<p class="empty">Tap Edit to add a target.</p>';
- return `<section class="g s6"><div class="top"><h2>Budget control, this month</h2><button class="ib" data-edit>Edit</button></div>${bud}</section><section class="g s6"><h2>Spending leaks</h2>${leak}</section><section class="g s12"><div class="top"><h2>Targets</h2><button class="ib" data-edit>Edit</button></div>${tg}</section>`}
+ return potsH(P)+`<section class="g s6"><div class="top"><h2>Budget control, this month</h2><button class="ib" data-edit>Edit</button></div>${bud}</section><section class="g s6"><h2>Spending leaks</h2>${leak}</section><section class="g s12"><div class="top"><h2>Targets</h2><button class="ib" data-edit>Edit</button></div>${tg}</section>`}
 
 function render(){
  const dlt=D.total-D.prevTotal,dp=D.prevTotal?dlt/Math.abs(D.prevTotal):0,
@@ -560,11 +573,10 @@ function render(){
  <div class="big${HIDE?' mask':''}" id="bn">${idr(D.total)}</div>
  <div class="sub"><span class="chip ${dir}">${dlt>=0?'▲':'▼'} ${HIDE?'':sg+sh(Math.abs(dlt))+' · '}${sg}${pc(Math.abs(dp))}</span><span>vs. previous month-end</span></div><div id="nw">${area(N)}</div></section>
 <section class="g s4"><div id="savingsContent"></div></section>
-<section class="g s6"><h2>Asset allocation</h2>${donut(topN(D.accounts.map(a=>({name:a.name,value:a.value})),6),[sh(D.total),'total'])}
+<section class="g s12"><h2>Asset allocation</h2>${donut(topN(D.accounts.map(a=>({name:a.name,value:a.value})),6),[sh(D.total),'total'])}
  <div class="sub" style="margin-top:16px">${kinds.map(k=>`<span class="chip">${esc(k.name)} ${pc(k.value/D.total)}</span>`).join('')}</div></section>
-<section class="g s6"><h2>Expense breakdown · this month</h2>${D.cats.length?donut(topN(D.cats.map(c=>({name:c.name,value:c.v})),6),[sh(D.exp),'this month']):'<p class="empty">No expenses this month.</p>'}</section>
-<section class="g s7"><h2>Income and expenses · 12 months</h2>${bars()}</section>
-<section class="g s5"><h2>Cumulative expenses</h2>${cumul()}<div class="mini"><span>Daily average</span><b>${idr(D.avg)}</b></div></section>
+<section class="g s12"><h2>Expense breakdown · this month</h2>${D.cats.length?donut(topN(D.cats.map(c=>({name:c.name,value:c.v})),6),[sh(D.exp),'this month']):'<p class="empty">No expenses this month.</p>'}</section>
+<section class="g s12"><h2>Income and expenses · 12 months</h2>${bars()}</section>
 <section class="g s6"><h2>Categories vs. last month</h2>${cats.map(c=>{const d=c.v-c.p;return `<div class="row"><span>${esc(c.name)}</span><div class="bartr"><u style="width:${c.v/cm*100}%"></u></div><span style="text-align:right">${sh(c.v)}<small class="${d>0?'dn':'up'}">${d>0?'+':'−'}${HIDE?(c.p?pc(Math.abs(d)/c.p):'new'):sh(Math.abs(d))}</small></span></div>`}).join('')||'<p class="empty">No data available.</p>'}</section>
 <section class="g s6"><h2>Largest expenses · this month</h2>${D.tops.map(t=>`<div class="tx"><span>${esc(t.d)}</span><div>${esc(t.n)}<p>${esc(t.c)}</p></div><b>${idr(t.v)}</b></div>`).join('')||'<p class="empty">No transactions this month.</p>'}</section>
 <section class="g s6"><h2>${D.needwant?'Needs and wants':'Top merchants'}</h2>${D.needwant?`<div class="nw"><u style="width:${nwv('need')/nwt*100}%;background:#0A84FF"></u><u style="width:${nwv('want')/nwt*100}%;background:#FF9F0A"></u><u style="width:${nwv('other')/nwt*100}%;background:var(--track)"></u></div><ul class="leg">${[['Needs','need','#0A84FF'],['Wants','want','#FF9F0A'],['Unlabeled','other','#8E8E93']].map(([a,k,c])=>`<li><i style="background:${c}"></i><span>${a}</span><b>${pc(nwv(k)/nwt)}</b><em>${sh(nwv(k))}</em></li>`).join('')}</ul>`:`<ul class="leg">${D.who.map((w,i)=>`<li><i style="background:${PAL[i]}"></i><span>${esc(w.name)}</span><b></b><em>${sh(w.value)}</em></li>`).join('')}</ul>`}</section>
@@ -612,19 +624,20 @@ document.addEventListener('keydown',e=>{if(e.key!=='Enter'&&e.key!==' ')return;c
 if(!/^(localhost|127\.)/.test(location.hostname))$('#lo').style.display='';
 let PL=null;
 const num=v=>Math.max(0,Math.round(+String(v).replace(/[^0-9]/g,'')||0));
-function readPlan(){const b={};document.querySelectorAll('#pm [data-b]').forEach(i=>{b[i.dataset.b]=num(i.value)});PL.b=b;
+function readPlan(){const b={};document.querySelectorAll('#pm [data-b]').forEach(i=>{b[i.dataset.b]=num(i.value)});PL.b=b;PL.p=[...document.querySelectorAll('#pm [data-p]')].map(el=>({name:el.querySelector('[data-f=pname]').value.trim(),accounts:[...el.querySelectorAll('[data-pa]:checked')].map(c=>c.dataset.pa),cash:[...el.querySelectorAll('[data-pc]:checked')].map(c=>c.dataset.pc)}));
  PL.t=[...document.querySelectorAll('#pm [data-t]')].map(el=>({name:el.querySelector('[data-f=name]').value.trim(),amount:num(el.querySelector('[data-f=amount]').value),deadline:el.querySelector('[data-f=deadline]').value,accounts:[...el.querySelectorAll('[data-a]:checked')].map(c=>c.dataset.a)}))}
 function planModal(){const names=[...new Set([...Object.keys(PL.b),...D.expenseCategories])];let m=$('#pm');if(!m){m=document.createElement('div');m.id='pm';m.className='pm';document.body.appendChild(m)}
  m.style.cssText='position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.55);overflow:auto;padding:max(16px,env(safe-area-inset-top)) 12px';
  m.innerHTML=`<div class="g" style="max-width:640px;margin:0 auto;background:var(--bg)"><div class="top"><h2>Monthly limits and targets</h2></div>${D.plan.storage?'':'<p class="errnote">Database is not connected yet, so changes cannot be saved.</p>'}
  <p style="color:var(--tx2);font-size:13px">Limits in Rupiah, digits only. Leave empty for no limit.</p><h2>Limits per month</h2>${names.map(n=>`<div class="pr"><span>${esc(n)}</span><input inputmode="numeric" data-b="${esc(n)}" value="${PL.b[n]||''}"></div>`).join('')}
- <h2>Targets</h2>${PL.t.map((t,i)=>`<div data-t="${i}" style="border-top:.5px solid var(--sep);padding-top:12px;margin-top:12px"><div class="pr"><input data-f="name" placeholder="Target name" value="${esc(t.name||'')}"><input data-f="amount" inputmode="numeric" placeholder="Amount" value="${t.amount||''}"></div><div class="pr"><input data-f="deadline" type="month" value="${esc(t.deadline||'')}"><button class="ib" data-del="${i}">Remove</button></div><div style="color:var(--tx2);font-size:13px;margin-bottom:4px">Accounts counted:</div>${D.accounts.map(a=>`<label><input type="checkbox" data-a="${esc(a.name)}" ${(t.accounts||[]).includes(a.name)?'checked':''}>${esc(a.name)}</label>`).join('')}</div>`).join('')}
+ <h2>Asset pots</h2><p style="color:var(--tx2);font-size:13px">Tick the accounts in each pot. Tick "cash" for idle cash inside the pot, for example cash ready to invest.</p>${PL.p.map((p,i)=>`<div data-p="${i}" style="border-top:.5px solid var(--sep);padding-top:12px;margin-top:12px"><div class="pr"><input data-f="pname" placeholder="Pot name" value="${esc(p.name||'')}"><button class="ib" data-pdel="${i}">Remove</button></div>${D.accounts.map(a=>`<label><input type="checkbox" data-pa="${esc(a.name)}" ${(p.accounts||[]).includes(a.name)?'checked':''}>${esc(a.name)}</label><label><input type="checkbox" data-pc="${esc(a.name)}" ${(p.cash||[]).includes(a.name)?'checked':''}>cash</label>`).join('')}</div>`).join('')}<p style="margin-top:12px"><button class="ib" id="ppadd">+ Add pot</button></p>
+ <h2>Targets</h2>${PL.t.map((t,i)=>`<div data-t="${i}" style="border-top:.5px solid var(--sep);padding-top:12px;margin-top:12px"><div class="pr"><input data-f="name" placeholder="Target name" value="${esc(t.name||'')}"><input data-f="amount" inputmode="numeric" placeholder="Amount" value="${t.amount||''}"></div><div class="pr"><input data-f="deadline" type="month" value="${esc(t.deadline||'')}"><button class="ib" data-del="${i}">Remove</button></div><div style="color:var(--tx2);font-size:13px;margin-bottom:4px">Accounts counted:</div><label><input type="checkbox" data-a="*" ${(t.accounts||[]).includes('*')?'checked':''}>Total assets</label>${D.accounts.map(a=>`<label><input type="checkbox" data-a="${esc(a.name)}" ${(t.accounts||[]).includes(a.name)?'checked':''}>${esc(a.name)}</label>`).join('')}</div>`).join('')}
  <p style="margin-top:12px"><button class="ib" id="padd">+ Add target</button></p><p id="perr" style="color:var(--neg);font-size:13px;margin-top:10px"></p>
  <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px"><button class="ib" id="pcancel">Cancel</button><button class="ib" id="psave" ${D.plan.storage?'':'disabled'} style="background:#0A84FF;color:#fff">Save</button></div></div>`}
-async function savePlan(){readPlan();const b=$('#psave');b.disabled=true;try{const r=await fetch('/api/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({budgets:PL.b,targets:PL.t.filter(t=>t.name&&t.amount>0)})});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);$('#pm').remove();await load(false)}catch(e){$('#perr').textContent='Failed to save: '+e.message;b.disabled=false}}
+async function savePlan(){readPlan();const b=$('#psave');b.disabled=true;try{const r=await fetch('/api/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({budgets:PL.b,targets:PL.t.filter(t=>t.name&&t.amount>0),pots:PL.p.filter(p=>p.name)})});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);$('#pm').remove();await load(false)}catch(e){$('#perr').textContent='Failed to save: '+e.message;b.disabled=false}}
 document.addEventListener('click',e=>{const t=e.target.closest&&e.target.closest('button');if(!t)return;
- if(t.hasAttribute('data-edit')){const r=D.plan.raw;PL={b:{...r.budgets},t:JSON.parse(JSON.stringify(r.targets||[]))};planModal()}
- else if(t.id==='padd'){readPlan();PL.t.push({name:'',amount:0,deadline:'',accounts:[]});planModal()}
+ if(t.hasAttribute('data-edit')){const r=D.plan.raw;PL={b:{...r.budgets},t:JSON.parse(JSON.stringify(r.targets||[])),p:JSON.parse(JSON.stringify((r.pots&&r.pots.length)?r.pots:['Dana darurat','Liquid harian','Investasi'].map(n=>({name:n,accounts:[],cash:[]}))))};planModal()}
+ else if(t.id==='ppadd'){readPlan();PL.p.push({name:'',accounts:[],cash:[]});planModal()}else if(t.dataset.pdel!==undefined){readPlan();PL.p.splice(+t.dataset.pdel,1);planModal()}else if(t.id==='padd'){readPlan();PL.t.push({name:'',amount:0,deadline:'',accounts:[]});planModal()}
  else if(t.dataset.del!==undefined){readPlan();PL.t.splice(+t.dataset.del,1);planModal()}
  else if(t.id==='pcancel')$('#pm').remove();else if(t.id==='psave')savePlan()});
 load(false);

@@ -52,7 +52,9 @@ def clean_plan(d):
             raise ValueError("Format tenggat salah")
         t.append(dict(name=str(x["name"])[:60], amount=num(x["amount"]), deadline=dl,
                       accounts=[str(a)[:60] for a in x.get("accounts", [])][:20]))
-    return dict(budgets=b, targets=t)
+    pots = [dict(name=str(x["name"])[:60], accounts=[str(a)[:60] for a in x.get("accounts", [])][:30],
+                 cash=[str(a)[:60] for a in x.get("cash", [])][:30]) for x in list(d.get("pots", []))[:8]]
+    return dict(budgets=b, targets=t, pots=pots)
 
 
 def sign(exp):
