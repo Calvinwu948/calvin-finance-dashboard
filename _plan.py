@@ -1,6 +1,0 @@
-# Isi limit bulanan dan target di sini (Rupiah, tanpa titik). 0 = belum diatur.
-PLAN = {
-    "budgets": {k: 0 for k in ["外出就餐", "非必需食品", "饮用水", "请客", "护肤与个护", "洗衣", "日用品", "话费",
-                               "学费", "学习用品", "家用汇款", "游戏比赛", "休假", "服装鞋履", "数码电器"]},
-    "targets": [{"name": "Dana darurat", "amount": 0, "accounts": ["SeaBank"], "deadline": "2027-12"}],
-}
