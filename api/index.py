@@ -16,12 +16,26 @@ CACHE = {}
 _dash.STORAGE = bool(KV_URL and KV_TOK)
 
 LOGIN = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Login</title><style>:root{color-scheme:light dark}body{font:16px system-ui;max-width:320px;margin:20vh auto;padding:0 20px}
-input,button{font:inherit;width:100%;box-sizing:border-box;padding:12px;margin-top:10px;border-radius:10px;border:1px solid #888}</style>
-<h2>Finance Dashboard</h2><p>MSG</p><form method="post" action="/login">
-<input type="password" name="password" placeholder="Password" required autofocus><button>Masuk</button></form>
-<p style="text-align:center;margin-top:20px"><a href="/demo">Lihat demo dengan data dummy</a></p>"""
-
+<title>Calvin Finance</title><style>
+:root{color-scheme:light dark;--bg:#eef2f9;--card:#fff;--tx:#111827;--mut:#5b6474;--line:#d8deea}
+@media(prefers-color-scheme:dark){:root{--bg:#07090f;--card:#141823;--tx:#f5f5f7;--mut:#9aa3b5;--line:#2b3244}}
+*{box-sizing:border-box;margin:0}
+body{font:16px -apple-system,system-ui,sans-serif;color:var(--tx);min-height:100dvh;display:grid;place-items:center;padding:20px;
+background:radial-gradient(circle at 15% 10%,rgba(10,132,255,.28),transparent 45%),radial-gradient(circle at 90% 90%,rgba(48,209,88,.2),transparent 45%),var(--bg)}
+main{width:100%;max-width:380px;background:var(--card);border:1px solid var(--line);border-radius:28px;padding:32px 26px;box-shadow:0 24px 60px rgba(0,0,0,.18)}
+svg{display:block;width:100%;height:64px;margin-bottom:20px}
+h1{font-size:28px;letter-spacing:-.03em}
+p{color:var(--mut);margin:6px 0 22px;font-size:14px}
+input,button,a{font:inherit;width:100%;min-height:50px;border-radius:14px;border:1px solid var(--line)}
+input{padding:0 16px;background:transparent;color:inherit}
+button{margin-top:12px;background:#0A72E8;border:0;color:#fff;font-weight:600;cursor:pointer}
+a{display:flex;align-items:center;justify-content:center;margin-top:12px;color:var(--tx);text-decoration:none;font-weight:500}
+input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid #0A84FF;outline-offset:2px}
+</style><main>
+<svg viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true"><path d="M2 56C40 52 55 36 90 40S145 52 180 30S240 34 268 20S300 10 318 6" fill="none" stroke="#0A84FF" stroke-width="4" stroke-linecap="round"/></svg>
+<h1>Calvin Finance</h1><p>MSG</p>
+<form method="post" action="/login"><input type="password" name="password" placeholder="Password" aria-label="Password" required><button>Masuk</button></form>
+<a href="/demo">Lihat demo dengan data dummy</a></main>"""
 
 def kv(*cmd):
     req = urllib.request.Request(KV_URL, data=json.dumps(list(cmd)).encode(), headers={
