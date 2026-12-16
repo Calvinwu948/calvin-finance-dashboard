@@ -53,7 +53,7 @@ def clean_plan(d):
         t.append(dict(name=str(x["name"])[:60], amount=num(x["amount"]), deadline=dl,
                       accounts=[str(a)[:60] for a in x.get("accounts", [])][:20]))
     pots = [dict(name=str(x["name"])[:60], accounts=[str(a)[:60] for a in x.get("accounts", [])][:30],
-                 cash=[str(a)[:60] for a in x.get("cash", [])][:30]) for x in list(d.get("pots", []))[:8]]
+                 amounts={str(k)[:60]: num(v) for k, v in list(x.get("amounts", {}).items())[:30]}) for x in list(d.get("pots", []))[:8]]
     return dict(budgets=b, targets=t, pots=pots)
 
 
