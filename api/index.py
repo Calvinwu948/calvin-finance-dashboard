@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _dash
+import _demo
 from _plan import PLAN
 
 PASSWORD = os.environ.get("APP_PASSWORD", "")
@@ -18,7 +19,8 @@ LOGIN = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="w
 <title>Login</title><style>:root{color-scheme:light dark}body{font:16px system-ui;max-width:320px;margin:20vh auto;padding:0 20px}
 input,button{font:inherit;width:100%;box-sizing:border-box;padding:12px;margin-top:10px;border-radius:10px;border:1px solid #888}</style>
 <h2>Finance Dashboard</h2><p>MSG</p><form method="post" action="/login">
-<input type="password" name="password" placeholder="Password" required autofocus><button>Masuk</button></form>"""
+<input type="password" name="password" placeholder="Password" required autofocus><button>Masuk</button></form>
+<p style="text-align:center;margin-top:20px"><a href="/demo">Lihat demo dengan data dummy</a></p>"""
 
 
 def kv(*cmd):
@@ -54,7 +56,7 @@ def clean_plan(d):
                       accounts=[str(a)[:60] for a in x.get("accounts", [])][:20]))
     pots = [dict(name=str(x["name"])[:60], accounts=[str(a)[:60] for a in x.get("accounts", [])][:30],
                  amounts={str(k)[:60]: num(v) for k, v in list(x.get("amounts", {}).items())[:30]}) for x in list(d.get("pots", []))[:8]]
-    return dict(budgets=b, targets=t, pots=pots)
+    return dict(budgets=b, targets=t, pots=pots, monthly=num(d.get("monthly", 0)))
 
 
 def sign(exp):
@@ -85,12 +87,17 @@ class handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         return "/" + q.get("p", [u.path.lstrip("/")])[0], q
 
+    def demo(self):
+        return "demo=1" in [p.strip() for p in self.headers.get("Cookie", "").split(";")]
+
     def body(self):
         return self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 20000)).decode()
 
     def do_POST(self):
         path, _ = self.route()
         if path == "/api/plan":
+            if self.demo():  # demo tidak boleh menimpa data asli
+                return self.send(403, '{"error":"Mode demo"}', "application/json")
             if not self.authed():
                 return self.send(401, '{"error":"Belum login"}', "application/json")
             if not _dash.STORAGE:
@@ -104,12 +111,23 @@ class handler(BaseHTTPRequestHandler):
         if len(PASSWORD) >= 12 and hmac.compare_digest(given.encode(), PASSWORD.encode()):
             exp = str(int(time.time()) + AGE)
             cookie = f"s={exp}.{sign(exp)}; Path=/; Max-Age={AGE}; HttpOnly; Secure; SameSite=Strict"
-            return self.send(303, "", headers=(("Location", "/"), ("Set-Cookie", cookie)))
+            return self.send(303, "", headers=(("Location", "/"), ("Set-Cookie", cookie),
+                                              ("Set-Cookie", "demo=; Path=/; Max-Age=0")))
         time.sleep(2)
         self.send(401, LOGIN.replace("MSG", "Password salah."))
 
     def do_GET(self):
         path, q = self.route()
+        if path == "/demo":
+            return self.send(303, "", headers=(("Location", "/"), ("Set-Cookie", "demo=1; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict")))
+        if self.demo():  # semua yang di bawah ini hanya data dummy
+            if path == "/logout":
+                return self.send(303, "", headers=(("Location", "/"), ("Set-Cookie", "demo=; Path=/; Max-Age=0")))
+            if path != "/api/data":
+                return self.send(200, _dash.TEMPLATE)
+            data = _dash.build(*_demo.data(TZ), TZ, _demo.PLAN)
+            data.update(fetched=time.time(), demo=True)
+            return self.send(200, json.dumps(data), "application/json")
         if len(PASSWORD) < 12 or not TOKEN:
             return self.send(500, "Atur WALLET_API_TOKEN dan APP_PASSWORD (minimal 12 karakter) di Vercel, lalu Redeploy.")
         if not self.authed():
