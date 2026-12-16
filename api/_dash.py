@@ -462,10 +462,10 @@ svg{display:block;width:100%;height:auto;overflow:visible}
 .seg1{transition:opacity .15s,stroke-width .15s}
 .donut:hover .seg1{opacity:.4}.donut .seg1:hover{opacity:1;stroke-width:18}
 .leg{list-style:none;padding:0;display:grid;gap:10px;font-size:14px}
-.leg li{display:grid;grid-template-columns:10px 1fr auto auto;gap:10px;align-items:center}
+.leg li{display:grid;grid-template-columns:10px minmax(70px,190px) minmax(40px,1fr) 56px 96px;gap:14px;align-items:center}.lb{display:block;height:8px;border-radius:9px;background:var(--track);overflow:hidden}.lb u{display:block;height:100%;border-radius:9px}.leg{gap:14px;font-size:15px}.chips2{display:flex;gap:8px;margin:0 0 16px;flex-wrap:wrap}.ib.on{background:var(--tx);color:var(--bg)}@media(max-width:520px){.leg li{grid-template-columns:10px 1fr 52px 84px}.lb{display:none}}
 .leg i{width:10px;height:10px;border-radius:50%}.leg b{font-weight:600}
 .leg em{font-style:normal;color:var(--tx2);min-width:60px;text-align:right}
-.split{display:grid;grid-template-columns:152px 1fr;gap:22px;align-items:center}
+.split{display:grid;grid-template-columns:230px 1fr;gap:40px;align-items:center}.s6 .split{grid-template-columns:152px 1fr;gap:22px}
 @media(max-width:520px){.split{grid-template-columns:1fr}.donut{max-width:180px;margin:0 auto}}
 .dc1{fill:var(--tx);font-size:17px;font-weight:700;letter-spacing:-.02em}.dc2{fill:var(--tx2);font-size:8.5px}
 .mini{display:grid;grid-template-columns:1fr auto;gap:9px 12px;margin-top:16px;padding-top:14px;border-top:.5px solid var(--sep);font-size:14px;color:var(--tx2)}
@@ -523,10 +523,13 @@ function area(n){const pts=D.networth.slice(-n),offset=D.networth.length-pts.len
  return `<svg viewBox="0 0 ${W} ${H}" class="ch" role="group" aria-label="Monthly asset value, linear scale starting at zero"><defs><linearGradient id="af" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0A84FF" stop-opacity=".32"/><stop offset="1" stop-color="#0A84FF" stop-opacity="0"/></linearGradient><linearGradient id="al" gradientUnits="userSpaceOnUse" x1="0" x2="${W}" y1="0" y2="0"><stop offset="0" stop-color="#64D2FF"/><stop offset=".55" stop-color="#0A84FF"/><stop offset="1" stop-color="#5E5CE6"/></linearGradient></defs>${grid(0,hi,y,L,W-R+4,W-R+12)}<line class="gl" x1="L" x2="${W-R}" y1="${bot}" y2="${bot}"/><path class="fade" d="${d}L${P[P.length-1][0]} ${bot}L${P[0][0]} ${bot}Z" fill="url(#af)"/><path class="draw" pathLength="1" d="${d}" fill="none" stroke="url(#al)" stroke-width="3.2" stroke-linecap="round"/>${labels}${pts.map((p,i)=>{const idx=offset+i,x0=pts.length===1?L:i===0?L:xs(i)-step/2,w=pts.length===1?W-R-L:i===0?step/2:i===pts.length-1?step/2:step;return `<rect x="${x0}" y="0" width="${w}" height="${H}" fill="transparent" data-nw-index="${idx}" tabindex="0" role="button" aria-label="${esc(p.l)}: ${idr(p.v)}; select for monthly change"/>`}).join('')}</svg><div id="nwdetail" class="nwdetail">${nwDetail(selected)}</div>`}
 function selectNW(i){if(!D||i<0||i>=D.networth.length)return;NW_SELECTED=i;const el=$('#nwdetail');if(el)el.innerHTML=nwDetail(i)}
 
-function donut(items,c){const t=items.reduce((s,x)=>s+x.value,0),R=54,C=2*Math.PI*R;let o=0;
+let XB=0;
+function xbHtml(){const all=D.cats.map(c=>({name:c.name,value:c.v})),tt=all.reduce((s,x)=>s+x.value,0),big=all.length>1&&all[0].value/tt>.5,items=XB&&big?all.slice(1):all,tot=items.reduce((s,x)=>s+x.value,0);
+ return (big?`<div class="chips2"><button class="ib${XB?'':' on'}" data-xb="0">All spending</button><button class="ib${XB?' on':''}" data-xb="1">Without ${esc(all[0].name)}</button></div>`:'')+donut(topN(items,6),[sh(tot),'this month'])}
+function donut(items,c){const t=items.reduce((s,x)=>s+x.value,0),mxv=Math.max(...items.map(x=>x.value),1),R=54,C=2*Math.PI*R;let o=0;
  const arcs=items.map((it,i)=>{const l=it.value/t*C,g=items.length>1?3:0,s=`<circle class="seg1" cx="70" cy="70" r="${R}" fill="none" stroke="${PAL[i%8]}" stroke-width="14" stroke-dasharray="${Math.max(l-g,.1)} ${C}" stroke-dashoffset="${-o}" transform="rotate(-90 70 70)" data-tip="${esc(`<small>${it.name}</small><b>${idr(it.value)} · ${pc(it.value/t)}</b>`)}"/>`;o+=l;return s}).join('');
  return `<div class="split"><svg viewBox="0 0 140 140" class="donut"><circle cx="70" cy="70" r="${R}" fill="none" stroke="var(--track)" stroke-width="14"/>${arcs}<text x="70" y="69" text-anchor="middle" class="dc1">${c[0]}</text><text x="70" y="84" text-anchor="middle" class="dc2">${c[1]}</text></svg>
- <ul class="leg">${items.map((it,i)=>`<li><i style="background:${PAL[i%8]}"></i><span>${esc(it.name)}</span><b>${pc(it.value/t)}</b><em>${sh(it.value)}</em></li>`).join('')}</ul></div>`}
+ <ul class="leg">${items.map((it,i)=>`<li><i style="background:${PAL[i%8]}"></i><span>${esc(it.name)}</span><span class="lb"><u style="width:${Math.max(it.value,0)/mxv*100}%;background:${PAL[i%8]}"></u></span><b>${pc(it.value/t)}</b><em>${sh(it.value)}</em></li>`).join('')}</ul></div>`}
 
 function bars(){const m=D.monthly,W=640,H=260,L=6,R=50,T=14,B=30,gw=(W-L-R)/m.length,bw=Math.min(15,gw/3),mx=Math.max(...m.flatMap(x=>[x.inc,x.exp]),1)*1.12,y=v=>T+(1-v/mx)*(H-T-B),bot=H-B;
  return `<svg viewBox="0 0 ${W} ${H}" class="ch"><defs><linearGradient id="bi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#30D158"/><stop offset="1" stop-color="#63E6A0"/></linearGradient><linearGradient id="be" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FF375F"/><stop offset="1" stop-color="#FF8A9B"/></linearGradient></defs>${grid(0,mx,y,L,W-R+4,W-R+12)}
@@ -575,9 +578,8 @@ function render(){
 <section class="g s4"><div id="savingsContent"></div></section>
 <section class="g s12"><h2>Asset allocation</h2>${donut(topN(D.accounts.map(a=>({name:a.name,value:a.value})),6),[sh(D.total),'total'])}
  <div class="sub" style="margin-top:16px">${kinds.map(k=>`<span class="chip">${esc(k.name)} ${pc(k.value/D.total)}</span>`).join('')}</div></section>
-<section class="g s12"><h2>Expense breakdown · this month</h2>${D.cats.length?donut(topN(D.cats.map(c=>({name:c.name,value:c.v})),6),[sh(D.exp),'this month']):'<p class="empty">No expenses this month.</p>'}</section>
+<section class="g s12"><h2>Expense breakdown · this month</h2><div id="xb">${D.cats.length?xbHtml():'<p class="empty">No expenses this month.</p>'}</div></section>
 <section class="g s12"><h2>Income and expenses · 12 months</h2>${bars()}</section>
-<section class="g s6"><h2>Categories vs. last month</h2>${cats.map(c=>{const d=c.v-c.p;return `<div class="row"><span>${esc(c.name)}</span><div class="bartr"><u style="width:${c.v/cm*100}%"></u></div><span style="text-align:right">${sh(c.v)}<small class="${d>0?'dn':'up'}">${d>0?'+':'−'}${HIDE?(c.p?pc(Math.abs(d)/c.p):'new'):sh(Math.abs(d))}</small></span></div>`}).join('')||'<p class="empty">No data available.</p>'}</section>
 <section class="g s6"><h2>Largest expenses · this month</h2>${D.tops.map(t=>`<div class="tx"><span>${esc(t.d)}</span><div>${esc(t.n)}<p>${esc(t.c)}</p></div><b>${idr(t.v)}</b></div>`).join('')||'<p class="empty">No transactions this month.</p>'}</section>
 <section class="g s6"><h2>${D.needwant?'Needs and wants':'Top merchants'}</h2>${D.needwant?`<div class="nw"><u style="width:${nwv('need')/nwt*100}%;background:#0A84FF"></u><u style="width:${nwv('want')/nwt*100}%;background:#FF9F0A"></u><u style="width:${nwv('other')/nwt*100}%;background:var(--track)"></u></div><ul class="leg">${[['Needs','need','#0A84FF'],['Wants','want','#FF9F0A'],['Unlabeled','other','#8E8E93']].map(([a,k,c])=>`<li><i style="background:${c}"></i><span>${a}</span><b>${pc(nwv(k)/nwt)}</b><em>${sh(nwv(k))}</em></li>`).join('')}</ul>`:`<ul class="leg">${D.who.map((w,i)=>`<li><i style="background:${PAL[i]}"></i><span>${esc(w.name)}</span><b></b><em>${sh(w.value)}</em></li>`).join('')}</ul>`}</section>
 <section class="g s6"><h2>Expenses by account</h2>${D.byAcc.length?donut(topN(D.byAcc,6),[sh(D.exp),'this month']):'<p class="empty">No data available.</p>'}</section>
@@ -637,7 +639,7 @@ function planModal(){const names=[...new Set([...Object.keys(PL.b),...D.expenseC
 async function savePlan(){readPlan();const b=$('#psave');b.disabled=true;try{const r=await fetch('/api/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({budgets:PL.b,targets:PL.t.filter(t=>t.name&&t.amount>0),pots:PL.p.filter(p=>p.name)})});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);$('#pm').remove();await load(false)}catch(e){$('#perr').textContent='Failed to save: '+e.message;b.disabled=false}}
 document.addEventListener('click',e=>{const t=e.target.closest&&e.target.closest('button');if(!t)return;
  if(t.hasAttribute('data-edit')){const r=D.plan.raw;PL={b:{...r.budgets},t:JSON.parse(JSON.stringify(r.targets||[])),p:JSON.parse(JSON.stringify((r.pots&&r.pots.length)?r.pots:['Dana darurat','Liquid harian','Investasi'].map(n=>({name:n,accounts:[],cash:[]}))))};planModal()}
- else if(t.id==='ppadd'){readPlan();PL.p.push({name:'',accounts:[],cash:[]});planModal()}else if(t.dataset.pdel!==undefined){readPlan();PL.p.splice(+t.dataset.pdel,1);planModal()}else if(t.id==='padd'){readPlan();PL.t.push({name:'',amount:0,deadline:'',accounts:[]});planModal()}
+ else if(t.dataset.xb!==undefined){XB=+t.dataset.xb;$('#xb').innerHTML=xbHtml()}else if(t.id==='ppadd'){readPlan();PL.p.push({name:'',accounts:[],cash:[]});planModal()}else if(t.dataset.pdel!==undefined){readPlan();PL.p.splice(+t.dataset.pdel,1);planModal()}else if(t.id==='padd'){readPlan();PL.t.push({name:'',amount:0,deadline:'',accounts:[]});planModal()}
  else if(t.dataset.del!==undefined){readPlan();PL.t.splice(+t.dataset.del,1);planModal()}
  else if(t.id==='pcancel')$('#pm').remove();else if(t.id==='psave')savePlan()});
 load(false);

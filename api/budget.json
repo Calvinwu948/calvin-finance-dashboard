@@ -1,0 +1,47 @@
+{
+  "_cara_isi": "Isi limit bulanan (Rupiah, tanpa titik). 0 = belum diatur. '休假' menghitung semua '休假·...'. Simpan, lalu klik Refresh.",
+  "budgets": {
+    "外出就餐": 0,
+    "非必需食品": 0,
+    "饮用水": 0,
+    "请客": 0,
+    "护肤与个护": 0,
+    "洗衣": 0,
+    "日用品": 0,
+    "话费": 0,
+    "学费": 0,
+    "学习用品": 0,
+    "家用汇款": 0,
+    "游戏比赛": 0,
+    "休假": 0,
+    "服装鞋履": 0,
+    "数码电器": 0
+  },
+  "pots": [
+    {
+      "name": "Dana darurat",
+      "accounts": [],
+      "cash": []
+    },
+    {
+      "name": "Liquid harian",
+      "accounts": [],
+      "cash": []
+    },
+    {
+      "name": "Investasi",
+      "accounts": [],
+      "cash": []
+    }
+  ],
+  "targets": [
+    {
+      "name": "Dana darurat",
+      "amount": 0,
+      "accounts": [
+        "SeaBank"
+      ],
+      "deadline": "2027-12"
+    }
+  ]
+}
