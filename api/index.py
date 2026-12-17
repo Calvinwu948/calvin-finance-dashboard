@@ -26,7 +26,7 @@ main{width:100%;max-width:380px;background:var(--card);border:1px solid var(--li
 svg{display:block;width:100%;height:64px;margin-bottom:20px}
 h1{font-size:28px;letter-spacing:-.03em}
 p{color:var(--mut);margin:6px 0 22px;font-size:14px}
-input,button,a{font:inherit;width:100%;min-height:50px;border-radius:14px;border:1px solid var(--line)}
+input,button,a{font:inherit;width:100%;min-height:50px;border-radius:99px;border:1px solid var(--line)}
 input{padding:0 16px;background:transparent;color:inherit}
 button{margin-top:12px;background:#0A72E8;border:0;color:#fff;font-weight:600;cursor:pointer}
 a{display:flex;align-items:center;justify-content:center;margin-top:12px;color:var(--tx);text-decoration:none;font-weight:500}
