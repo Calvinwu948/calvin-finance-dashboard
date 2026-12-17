@@ -70,7 +70,10 @@ def clean_plan(d):
                       accounts=[str(a)[:60] for a in x.get("accounts", [])][:20]))
     pots = [dict(name=str(x["name"])[:60], accounts=[str(a)[:60] for a in x.get("accounts", [])][:30],
                  amounts={str(k)[:60]: num(v) for k, v in list(x.get("amounts", {}).items())[:30]}) for x in list(d.get("pots", []))[:8]]
-    return dict(budgets=b, targets=t, pots=pots, monthly=num(d.get("monthly", 0)))
+    out = dict(budgets=b, targets=t, pots=pots, monthly=num(d.get("monthly", 0)))
+    if isinstance(d.get("savex"), list):  # daftar kosong = tidak ada yang dikeluarkan
+        out["savex"] = list(dict.fromkeys(str(a)[:60] for a in d["savex"]))[:40]
+    return out
 
 
 def sign(exp):
