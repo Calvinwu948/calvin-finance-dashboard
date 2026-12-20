@@ -35,7 +35,23 @@ input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid #0A84
 <svg viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true"><path d="M2 56C40 52 55 36 90 40S145 52 180 30S240 34 268 20S300 10 318 6" fill="none" stroke="#0A84FF" stroke-width="4" stroke-linecap="round"/></svg>
 <h1>Calvin Finance</h1><p>MSG</p>
 <form method="post" action="/login"><input type="password" name="password" placeholder="Password" aria-label="Password" required><button>Masuk</button></form>
-<a href="/demo">Lihat demo dengan data dummy</a></main>"""
+<a href="/demo">Lihat demo dengan data dummy</a></main>
+<script>
+(function(){var f=document.querySelector('form'),m=document.querySelector('main'),s=m.querySelector('svg'),p=s.querySelector('path');
+if(matchMedia('(prefers-reduced-motion:reduce)').matches)return;
+f.addEventListener('submit',function(e){e.preventDefault();var btn=f.querySelector('button');btn.disabled=true;
+var t0=Date.now(),body=new URLSearchParams(new FormData(f)).toString();
+fetch('/login',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body,redirect:'manual'}).then(function(r){
+ if(r.type!=='opaqueredirect'&&r.status!==0){return r.text().then(function(h){document.open();document.write(h);document.close()})}
+ var b=s.getBoundingClientRect(),o=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ o.setAttribute('viewBox','0 0 320 64');o.setAttribute('preserveAspectRatio','none');
+ o.innerHTML='<defs><linearGradient id="lf" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2F8CFF" stop-opacity=".4"/><stop offset="1" stop-color="#2F8CFF" stop-opacity="0"/></linearGradient></defs><path id="la" d="'+p.getAttribute('d')+'L318 64L2 64Z" fill="url(#lf)" opacity="0" style="transition:opacity .6s .25s"/><path d="'+p.getAttribute('d')+'" fill="none" stroke="#0A84FF" stroke-width="4" stroke-linecap="round" vector-effect="non-scaling-stroke"/>';
+ o.style.cssText='position:fixed;z-index:9;left:'+b.left+'px;top:'+b.top+'px;width:'+b.width+'px;height:'+b.height+'px;margin:0;transition:all .75s cubic-bezier(.3,.8,.2,1)';
+ document.body.appendChild(o);m.style.transition='opacity .35s';m.style.opacity=0;o.getBoundingClientRect();
+ o.style.left='0';o.style.top='28vh';o.style.width='100vw';o.style.height='44vh';o.querySelector('#la').setAttribute('opacity','1');
+ setTimeout(function(){location.replace('/')},Math.max(0,850-(Date.now()-t0)))
+}).catch(function(){f.submit()})})})();
+</script>"""
 
 def kv(*cmd):
     req = urllib.request.Request(KV_URL, data=json.dumps(list(cmd)).encode(), headers={
