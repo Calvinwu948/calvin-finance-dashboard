@@ -15,7 +15,7 @@ AGE = 7 * 86400
 CACHE = {}
 _dash.STORAGE = bool(KV_URL and KV_TOK)
 
-LOGIN = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+LOGIN = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#eef2f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#07090f" media="(prefers-color-scheme: dark)">
 <title>Calvin Finance</title><style>
 :root{color-scheme:light dark;--bg:#eef2f9;--card:#fff;--tx:#111827;--mut:#5b6474;--line:#d8deea}
 @media(prefers-color-scheme:dark){:root{--bg:#07090f;--card:#141823;--tx:#f5f5f7;--mut:#9aa3b5;--line:#2b3244}}
@@ -34,7 +34,7 @@ input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid #0A84
 </style><main>
 <svg viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true"><path d="M2 56C40 52 55 36 90 40S145 52 180 30S240 34 268 20S300 10 318 6" fill="none" stroke="#0A84FF" stroke-width="4" stroke-linecap="round"/></svg>
 <h1>Calvin Finance</h1><p>MSG</p>
-<form method="post" action="/login"><input type="password" name="password" placeholder="Password" aria-label="Password" required><button>Masuk</button></form>
+<form method="post" action="/login"><input type="password" name="password" placeholder="Password" aria-label="Password" autocomplete="current-password" enterkeyhint="go" required><button>Masuk</button></form>
 <a href="/demo">Lihat demo dengan data dummy</a></main>
 <script>
 (function(){var f=document.querySelector('form'),m=document.querySelector('main'),s=m.querySelector('svg'),p=s.querySelector('path');
