@@ -17,6 +17,20 @@ from calendar import monthrange
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 
+try:
+    import _fx  # kurs mata uang ke rupiah (api/_fx.py)
+except ImportError:
+    _fx = None
+FX = None  # diisi api/index.py (dengan cache Redis); kalau kosong dibuat otomatis tanpa Redis
+CRYPTO = {"BTC", "ETH", "USDT", "USDC", "BNB", "SOL", "XRP", "ADA", "DOGE", "LTC", "TRX", "DOT", "TON"}
+
+
+def get_fx():
+    global FX
+    if FX is None and _fx:
+        FX = _fx.FX()
+    return FX
+
 BASE = "https://rest.budgetbakers.com/wallet/v1/api/"
 TRANSFER_CAT = "5c5c4e21-00c8-8000-8000-000000000000"
 # Record penyesuaian nilai aset (snapshot bulanan): dihitung di net worth, tapi bukan pemasukan/pengeluaran
@@ -218,17 +232,34 @@ def build(accs, cats, recs, tz, plan=None):
     now = datetime.now(timezone.utc).replace(tzinfo=None) + off
     cmap = {c["id"]: c.get("name", "?") for c in cats}
     kmap = {c["id"]: str(c.get("cardinality") or "").lower() for c in cats}  # need / want / must dari kategori
-    cur = Counter(a.get("currencyCode") or "IDR" for a in accs).most_common(1)[0][0]
-    use = {a["id"]: a for a in accs if not a.get("archived") and not a.get("excludeFromStats")
-           and (a.get("currencyCode") or cur) == cur}
+    cur = "IDR"  # semua angka dashboard dalam rupiah; mata uang lain dikonversi lewat api/_fx.py
+    fx = get_fx()
     aname = {a["id"]: a["name"] for a in accs}
+    live = {a["id"]: a for a in accs if not a.get("archived") and not a.get("excludeFromStats")}
+    acur = {i: (a.get("currencyCode") or cur).upper() for i, a in live.items()}
+
+    P = []  # record mentah: (record, tanggal lokal, mata uang asli, nilai asli)
+    for r in recs:
+        if r.get("accountId") not in live:
+            continue
+        amt = r["amount"]
+        c = ((amt.get("currencyCode") if isinstance(amt, dict) else None) or acur[r["accountId"]]).upper()
+        d = datetime.fromisoformat(r["recordDate"].replace("Z", "+00:00")).replace(tzinfo=None) + off
+        P.append((r, d, c, amt["value"] if isinstance(amt, dict) else amt))
+
+    foreign = ({c for c in acur.values()} | {p[2] for p in P}) - {cur}
+    if fx and foreign:
+        fx.prepare({(c, d.date()) for _, d, c, _v in P if c != cur}, foreign)
+    rate_now = lambda c: 1.0 if c == cur else (fx.latest(c) if fx else None)
+    rate_on = lambda c, day: 1.0 if c == cur else (fx.on(c, day) if fx else None)
+    missing = sorted(c for c in foreign if rate_now(c) is None)  # tanpa kurs: tidak dihitung, tapi diberi catatan
+    use = {i: a for i, a in live.items() if acur[i] not in missing}
 
     R = []
-    for r in recs:
-        if r.get("accountId") not in use:
+    for r, d, c, vo in P:
+        if r.get("accountId") not in use or c in missing:
             continue
-        v = r["amount"]["value"] if isinstance(r["amount"], dict) else r["amount"]
-        d = datetime.fromisoformat(r["recordDate"].replace("Z", "+00:00")).replace(tzinfo=None) + off
+        v, vn = vo * rate_on(c, d.date()), vo * rate_now(c)  # v: kurs hari transaksi, vn: kurs hari ini (untuk net worth)
         cobj = r.get("category") if isinstance(r.get("category"), dict) else {}
         cid = r.get("categoryId") or cobj.get("id")
         cname = cmap.get(cid) or cobj.get("name")
@@ -237,20 +268,21 @@ def build(accs, cats, recs, tz, plan=None):
         card = kmap.get(cid) or str(cobj.get("cardinality") or "").lower()
         if card in ("need", "must"): labs.add("need")
         elif card == "want": labs.add("want")
-        R.append(dict(id=r.get("id") or f"{r['accountId']}:{r['recordDate']}:{v}", v=v, d=d, tr=tr,
+        R.append(dict(id=r.get("id") or f"{r['accountId']}:{r['recordDate']}:{vo}", v=v, vn=vn, vo=vo, ccy=c,
+                      rt=(v / vo if vo else rate_on(c, d.date())), d=d, tr=tr,
                       acc=r["accountId"], cat=cmap.get(cid) or cobj.get("name") or "Uncategorized",
                       who=r.get("counterParty") or r.get("note") or cmap.get(cid, "?"),
                       note=r.get("note") or "", labs=labs))
 
     def bal(a):
         b = a.get("balance") or {}
-        return float(b.get("currentBalance", 0) or 0)
+        return float(b.get("currentBalance", 0) or 0) * rate_now(acur.get(a["id"], cur))
 
     total = sum(bal(a) for a in use.values())
 
     def kind(a):
         s = f"{a['name']} {a.get('accountType','')}".lower()
-        if re.search(r"btc|bitcoin|比特币|usdt|crypto|kripto|eth", s): return "Crypto"
+        if re.search(r"btc|bitcoin|比特币|usdt|crypto|kripto|eth", s) or acur.get(a["id"]) in CRYPTO: return "Crypto"
         if a.get("isInvestmentAccount") or "invest" in s: return "Investments"
         return "Cash & bank"
 
@@ -274,7 +306,7 @@ def build(accs, cats, recs, tz, plan=None):
     for (y, m) in nw_months:
         ny, nm = madd(y, m, 1)
         end = datetime(ny, nm, 1)
-        after = sum(r["v"] for r in R if r["d"] >= end) if (y, m) != (cy, cm) else 0
+        after = sum(r["vn"] for r in R if r["d"] >= end) if (y, m) != (cy, cm) else 0
         lbl = ML[m - 1] if y == cy else f"{ML[m - 1]} {str(y)[2:]}"
         networth.append(dict(l=lbl, v=total - after, g=None))
     for i in range(1, len(networth)):
@@ -347,8 +379,11 @@ def build(accs, cats, recs, tz, plan=None):
         who=[dict(name=k, value=v) for k, v in sorted(who.items(), key=lambda x: -x[1])[:6]],
         expenses=[dict(id=r["id"], date=r["d"].date().isoformat(), name=r["who"], category=r["cat"],
                        account=aname[r["acc"]], note=r["note"], amount=abs(r["v"]),
-                       type="transfer" if r["tr"] else "income" if r["v"] > 0 else "expense")
+                       type="transfer" if r["tr"] else "income" if r["v"] > 0 else "expense",
+                       **({"ccy": r["ccy"], "orig": abs(r["vo"]), "rate": r["rt"]} if r["ccy"] != cur else {}))
                   for r in sorted(R, key=lambda x: x["d"], reverse=True)],
+        fx=dict(base=cur, rates={c: rate_now(c) for c in sorted(foreign) if c not in missing}, missing=missing,
+                asof=fx.asof if fx else None, approx=fx.approx if fx else 0, pending=fx.pending if fx else 0) if foreign else None,
         ledgerCategories=sorted({r["cat"] for r in R}),
         expenseCategories=sorted({r["cat"] for r in R if not r["tr"] and r["v"] < 0}),
         expenseAccounts=sorted({aname[r["acc"]] for r in R}),
@@ -803,7 +838,7 @@ function render(){
  $('#app').innerHTML=tabs()+`<div class="hd"><h1>Overview</h1><p>${D.month}</p></div><div class="grid">
 <section class="g s8"><div class="top"><h2>Total assets</h2><div class="seg" id="seg">${[3,6,12,0].map(n=>`<button data-n="${n}" class="${n==N?'on':''}">${n?n+' mo':'All'}</button>`).join('')}</div></div>
  <div class="big" id="bn">${idr(D.total)}</div>
- <div class="sub"><span class="chip ${dir}">${dlt>=0?'▲':'▼'} ${HIDE?'':sg+sh(Math.abs(dlt))+' · '}${sg}${pc(Math.abs(dp))}</span><span>vs. previous month-end</span></div><div id="nw">${area(N)}</div></section>
+ <div class="sub"><span class="chip ${dir}">${dlt>=0?'▲':'▼'} ${HIDE?'':sg+sh(Math.abs(dlt))+' · '}${sg}${pc(Math.abs(dp))}</span><span>vs. previous month-end</span></div>${fxNote()}<div id="nw">${area(N)}</div></section>
 <section class="g s4">${srShell()}</section>${PLT}
 <section class="g s12"><div class="top"><h2>Asset allocation</h2><button class="ib" data-edit="pots">Edit pots</button></div><div id="alloc">${alHtml()}</div></section>
 <section class="g s12"><h2>Expense breakdown · this month</h2><div id="xb">${D.cats.length?xbHtml():'<p class="empty">No expenses this month.</p>'}</div></section>
@@ -818,9 +853,11 @@ ${PM}
  first=false}
 
 function filteredExpenses(){const q=$('#lfq').value.trim().toLocaleLowerCase(),from=$('#lfrom').value,to=$('#lto').value,cat=$('#lcat').value,acc=$('#lacc').value;return D.expenses.filter(x=>(!q||`${x.name} ${x.note} ${x.category} ${x.account}`.toLocaleLowerCase().includes(q))&&(!from||x.date>=from)&&(!to||x.date<=to)&&(!cat||x.category===cat)&&(!acc||x.account===acc)&&(LT==='all'||x.type===LT))}
-function renderLedger(){const rows=filteredExpenses(),pages=Math.max(1,Math.ceil(rows.length/PAGE_SIZE));ledgerPage=Math.min(ledgerPage,pages-1);const start=ledgerPage*PAGE_SIZE,shown=rows.slice(start,start+PAGE_SIZE);$('#ledgerbody').innerHTML=`<div class="ledgerbar"><span>${rows.length.toLocaleString('en-US')} transactions · ${rows.length?`${start+1}–${Math.min(start+PAGE_SIZE,rows.length)}`:'0'}${LT!=='all'&&rows.length?' · total '+idr(rows.reduce((s,x)=>s+x.amount,0)):''}</span><div class="pages"><button id="lprev" ${ledgerPage===0?'disabled':''}>Previous</button><span>${ledgerPage+1}/${pages}</span><button id="lnext" ${ledgerPage>=pages-1?'disabled':''}>Next</button><button id="lexport">Download CSV</button></div></div>${shown.length?`<div class="ledgerrows"><div class="ledgerhead"><span>Date</span><span>Transaction</span><span>Category</span><span>Account</span><span>Amount</span></div>${shown.map(x=>`<div class="ledgerrow"><span class="lmeta">${esc(x.date)}</span><span class="${HIDE?'blr':''}">${esc(x.name)}${x.note&&x.note!==x.name?`<small>${esc(x.note)}</small>`:''}</span><span class="lcat">${esc(x.category)}</span><span>${esc(x.account)}</span><b class="${x.type==='income'?'up':''}">${x.type==='income'?'+':''}${idr(x.amount)}</b></div>`).join('')}</div>`:'<p class="empty">No transactions match these filters.</p>'}`;$('#lprev').onclick=()=>{ledgerPage--;renderLedger()};$('#lnext').onclick=()=>{ledgerPage++;renderLedger()};$('#lexport').onclick=()=>downloadExpenses(rows)}
+function fxo(x){if(HIDE)return'\u2063'+x.ccy+' 8.888\u2063';return x.ccy+' '+new Intl.NumberFormat('en-US',{maximumFractionDigits:x.orig<1?8:2}).format(x.orig)}
+function fxNote(){const f=D.fx;if(!f)return'';const k=Object.keys(f.rates||{}),p=[];if(k.length)p.push(`<span>Converted to IDR</span> <span>${esc(k.join(', '))}</span>`+(f.asof?` <span>· rates</span> <span>${esc(f.asof)}</span>`:''));if(f.approx)p.push('<span>Some transactions use the rate of the nearest available day.</span>');if(f.pending)p.push('<span>Some historical rates are still loading, refresh in a moment.</span>');if(f.missing&&f.missing.length)p.push(`<span class="dn">No rate for</span> <span class="dn">${esc(f.missing.join(', '))}</span><span class="dn">: excluded.</span>`);return p.length?`<p class="hint" id="fxn">${p.join(' · ')}</p>`:''}
+function renderLedger(){const rows=filteredExpenses(),pages=Math.max(1,Math.ceil(rows.length/PAGE_SIZE));ledgerPage=Math.min(ledgerPage,pages-1);const start=ledgerPage*PAGE_SIZE,shown=rows.slice(start,start+PAGE_SIZE);$('#ledgerbody').innerHTML=`<div class="ledgerbar"><span>${rows.length.toLocaleString('en-US')} transactions · ${rows.length?`${start+1}–${Math.min(start+PAGE_SIZE,rows.length)}`:'0'}${LT!=='all'&&rows.length?' · total '+idr(rows.reduce((s,x)=>s+x.amount,0)):''}</span><div class="pages"><button id="lprev" ${ledgerPage===0?'disabled':''}>Previous</button><span>${ledgerPage+1}/${pages}</span><button id="lnext" ${ledgerPage>=pages-1?'disabled':''}>Next</button><button id="lexport">Download CSV</button></div></div>${shown.length?`<div class="ledgerrows"><div class="ledgerhead"><span>Date</span><span>Transaction</span><span>Category</span><span>Account</span><span>Amount</span></div>${shown.map(x=>`<div class="ledgerrow"><span class="lmeta">${esc(x.date)}</span><span class="${HIDE?'blr':''}">${esc(x.name)}${x.note&&x.note!==x.name?`<small>${esc(x.note)}</small>`:''}</span><span class="lcat">${esc(x.category)}</span><span>${esc(x.account)}</span><b class="${x.type==='income'?'up':''}">${x.type==='income'?'+':''}${idr(x.amount)}${x.ccy?`<small>${fxo(x)}</small>`:''}</b></div>`).join('')}</div>`:'<p class="empty">No transactions match these filters.</p>'}`;$('#lprev').onclick=()=>{ledgerPage--;renderLedger()};$('#lnext').onclick=()=>{ledgerPage++;renderLedger()};$('#lexport').onclick=()=>downloadExpenses(rows)}
 function bindLedger(){['lfq','lfrom','lto','lcat','lacc','ltype'].forEach(id=>$('#'+id).addEventListener(id==='lfq'?'input':'change',()=>{if(id==='ltype')LT=$('#ltype').value;ledgerPage=0;renderLedger()}))}
-function downloadExpenses(rows){const cell=(v,isText=false)=>{let s=String(v??'');if(isText&&/^\s*[=+\-@]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'},csv=['Date,Merchant,Category,Account,Note,Type,Amount',...rows.map(x=>[x.date,x.name,x.category,x.account,x.note,x.type,x.amount].map((v,i)=>cell(v,i<6)).join(','))].join('\r\n'),blob=new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='expense-history.csv';a.click();URL.revokeObjectURL(url)}
+function downloadExpenses(rows){const cell=(v,isText=false)=>{let s=String(v??'');if(isText&&/^\s*[=+\-@]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'},csv=['Date,Merchant,Category,Account,Note,Type,Amount,Original amount,Currency,Rate to IDR',...rows.map(x=>[x.date,x.name,x.category,x.account,x.note,x.type,x.amount,x.orig??'',x.ccy??'',x.rate??''].map((v,i)=>cell(v,i<6)).join(','))].join('\r\n'),blob=new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='expense-history.csv';a.click();URL.revokeObjectURL(url)}
 
 async function load(refresh){const b=$('#rf');b.classList.add('spin');b.disabled=true;
  try{const r=await fetch('/api/data'+(refresh?'?refresh=1':''));const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);if(j.demo&&!D)HIDE=false,syncHide();D=j;if(refresh){SR_SELECTED=null;NW_SELECTED=null;ROLL=true}render();if(TAB==='left'&&refresh)tkInit()}
@@ -920,7 +957,7 @@ const SRCX=new Set(['Stocks','Dana darurat','Liquid harian','Investasi','Lainnya
 NM.forEach((t,i)=>{SRC[t[0]]=i;[t[1],t[2]].forEach(x=>{if(SRCX.has(x))SRC[x]=i})});
 const NRE=new RegExp(Object.keys(SRC).sort((a,b)=>b.length-a.length).map(k=>k.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'),'g'),LI={zh:0,en:1,id:2};
 const MN='Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' '),MF='January February March April May June July August September October November December'.split(' '),mi=a=>MN.indexOf(a.slice(0,3))+1,MR=MN.join('|'),MFR=MF.join('|');
-const ZE={'Kalau gua beli ini…':'如果我买这个…','On track':'正常','Too fast':'偏快','Critical':'告急','over budget':'已超支','left to spend':'本月可花','Edit budget':'编辑预算','Monthly budget':'每月预算','This puts you over the monthly budget.':'这笔会让本月超出预算。','Daily spending':'每日支出','Set one total for the month to see the tank. Spent so far:':'设定月度总额即可看到水箱。','Budget tank':'预算水箱','No data yet':'暂无数据','Nothing is over limit or running fast.':'没有超限或偏快的分类。','in pot':'池内金额','Cash':'现金','By category':'按分类','Income and expenses · 12 months':'收支 · 12个月','Excluded from savings rate':'从储蓄率中排除','Exclude from savings rate':'从储蓄率中排除','Savings rate basis':'储蓄率口径','Tap Edit to leave a category, like family remittance, out of the savings rate.':'点击编辑，可将某个分类（如家用汇款）排除在储蓄率之外。','Tick the categories that are obligations rather than spending choices, like family remittance. The Without button leaves them out of expenses when the savings rate is calculated.':'勾选属于义务性支出而非消费选择的分类，如家用汇款。点击“不含”按钮后，计算储蓄率时将不计入这些支出。','Finance':'财务','Hide':'隐藏','Show':'显示','Logout':'退出登录','Refresh':'刷新','Left to spend':'本月可花','Overview':'总览','Over budget by':'已超支','You can still spend':'你还可以花','Monthly budget':'每月预算','One total in Rupiah, no categories needed.':'设定一个印尼盾总额，无需分类。','Save budget':'保存预算','Total assets':'总资产','3 mo':'3个月','6 mo':'6个月','12 mo':'12个月','All':'全部','vs. previous month-end':'较上月末','Income':'收入','Expenses':'支出','Net savings':'净储蓄','Asset allocation':'资产配置','Edit pots':'编辑资金池','All assets':'全部资产','total':'总计','this month':'本月','Investments':'投资','Cash & bank':'现金与银行','Crypto':'加密货币','Expense breakdown · this month':'支出构成 · 本月','All spending':'全部支出','Income and expenses · 12 months':'收支 · 12个月','Largest expenses · this month':'本月最大支出','Spending this month':'本月支出','By account':'按账户','Needs and wants':'必需与想要','Needs':'必需','Wants':'想要','Unlabeled':'未标注','Top merchants':'主要商家','Budget control, this month':'预算控制 · 本月','Edit limits':'编辑限额','Edit targets':'编辑目标','Edit':'编辑','Spending leaks':'支出漏洞','View ›':'查看 ›','Targets':'目标','Saved':'已存','Target':'目标额','Remaining':'还差','Reached':'已达成','Needed per month':'每月需存','Status':'状态','Transfers & adjustments':'转账与调整','All types':'全部类型','All categories':'全部分类','All accounts':'全部账户','All transactions':'全部交易','Previous':'上一页','Next':'下一页','Download CSV':'下载 CSV','Date':'日期','Transaction':'交易','Category':'分类','Account':'账户','Amount':'金额','Last month':'上月','No limit':'未设限','No income':'无收入','No income recorded':'暂无收入记录','No month data':'暂无月度数据','No prior month':'暂无上月数据','None this month':'本月暂无','Nothing left for this month.':'本月已无余额。','No data available.':'暂无数据。','No expenses this month.':'本月暂无支出。','No transactions this month.':'本月暂无交易。','No transactions match these filters.':'没有符合筛选条件的交易。','Deficit':'赤字','Deficit this month':'本月赤字','Below the 80% target':'低于80%目标','Approaching the 80% target':'接近80%目标','Asset pots':'资金池','Monthly limits':'月度限额','Pot names':'资金池名称','Remove':'删除','+ Add pot':'+ 添加资金池','+ Add target':'+ 添加目标','Split each account':'拆分每个账户','Rest goes to':'余额归入','Accounts counted':'计入的账户','New pot':'新资金池','No balance in this pot.':'此资金池暂无余额。','Cancel':'取消','Save':'保存','Unable to load data':'无法加载数据','Loading Wallet data…':'正在加载 Wallet 数据…','Enter an amount above 0.':'请输入大于 0 的金额。','Demo mode, all numbers are made up. Tap Logout to exit.':'演示模式，所有数字均为虚构。点击“退出登录”即可退出。','Database is not connected yet, so changes cannot be saved.':'数据库尚未连接，无法保存更改。','Monthly limit in Rupiah. Leave empty for no limit.':'以印尼盾设定每月限额，留空表示不设限。','Tap Edit limits to set monthly limits.':'点击“编辑限额”设置每月限额。','Tap Edit pots to split your balances into pots.':'点击“编辑资金池”来划分你的余额。','Tap Edit targets to add one.':'点击“编辑目标”添加目标。','Search merchant or note…':'搜索商家或备注…','Hide amounts':'隐藏金额','Show amounts':'显示金额','Refresh data from Wallet':'从 Wallet 刷新数据','Search transactions':'搜索交易','Transaction type':'交易类型','From date':'起始日期','To date':'截止日期','Pot name':'资金池名称','Target name':'目标名称','Check the ':'请检查 ','Language':'语言','Monthly asset value, linear scale starting at zero':'每月资产价值，线性刻度从零开始','Type how much of each account belongs to each pot. "Rest goes to" takes whatever is left.':'输入每个账户分配给各资金池的金额。“余额归入”会接收剩余部分。'},
+const ZE={'Some transactions use the rate of the nearest available day.':'部分交易使用了最近一天的汇率。','Converted to IDR':'已换算为印尼盾','· rates':'· 汇率','Some historical rates are still loading, refresh in a moment.':'部分历史汇率仍在加载，请稍后刷新。','No rate for':'缺少汇率：',': excluded.':'（已排除）','Kalau gua beli ini…':'如果我买这个…','On track':'正常','Too fast':'偏快','Critical':'告急','over budget':'已超支','left to spend':'本月可花','Edit budget':'编辑预算','Monthly budget':'每月预算','This puts you over the monthly budget.':'这笔会让本月超出预算。','Daily spending':'每日支出','Set one total for the month to see the tank. Spent so far:':'设定月度总额即可看到水箱。','Budget tank':'预算水箱','No data yet':'暂无数据','Nothing is over limit or running fast.':'没有超限或偏快的分类。','in pot':'池内金额','Cash':'现金','By category':'按分类','Income and expenses · 12 months':'收支 · 12个月','Excluded from savings rate':'从储蓄率中排除','Exclude from savings rate':'从储蓄率中排除','Savings rate basis':'储蓄率口径','Tap Edit to leave a category, like family remittance, out of the savings rate.':'点击编辑，可将某个分类（如家用汇款）排除在储蓄率之外。','Tick the categories that are obligations rather than spending choices, like family remittance. The Without button leaves them out of expenses when the savings rate is calculated.':'勾选属于义务性支出而非消费选择的分类，如家用汇款。点击“不含”按钮后，计算储蓄率时将不计入这些支出。','Finance':'财务','Hide':'隐藏','Show':'显示','Logout':'退出登录','Refresh':'刷新','Left to spend':'本月可花','Overview':'总览','Over budget by':'已超支','You can still spend':'你还可以花','Monthly budget':'每月预算','One total in Rupiah, no categories needed.':'设定一个印尼盾总额，无需分类。','Save budget':'保存预算','Total assets':'总资产','3 mo':'3个月','6 mo':'6个月','12 mo':'12个月','All':'全部','vs. previous month-end':'较上月末','Income':'收入','Expenses':'支出','Net savings':'净储蓄','Asset allocation':'资产配置','Edit pots':'编辑资金池','All assets':'全部资产','total':'总计','this month':'本月','Investments':'投资','Cash & bank':'现金与银行','Crypto':'加密货币','Expense breakdown · this month':'支出构成 · 本月','All spending':'全部支出','Income and expenses · 12 months':'收支 · 12个月','Largest expenses · this month':'本月最大支出','Spending this month':'本月支出','By account':'按账户','Needs and wants':'必需与想要','Needs':'必需','Wants':'想要','Unlabeled':'未标注','Top merchants':'主要商家','Budget control, this month':'预算控制 · 本月','Edit limits':'编辑限额','Edit targets':'编辑目标','Edit':'编辑','Spending leaks':'支出漏洞','View ›':'查看 ›','Targets':'目标','Saved':'已存','Target':'目标额','Remaining':'还差','Reached':'已达成','Needed per month':'每月需存','Status':'状态','Transfers & adjustments':'转账与调整','All types':'全部类型','All categories':'全部分类','All accounts':'全部账户','All transactions':'全部交易','Previous':'上一页','Next':'下一页','Download CSV':'下载 CSV','Date':'日期','Transaction':'交易','Category':'分类','Account':'账户','Amount':'金额','Last month':'上月','No limit':'未设限','No income':'无收入','No income recorded':'暂无收入记录','No month data':'暂无月度数据','No prior month':'暂无上月数据','None this month':'本月暂无','Nothing left for this month.':'本月已无余额。','No data available.':'暂无数据。','No expenses this month.':'本月暂无支出。','No transactions this month.':'本月暂无交易。','No transactions match these filters.':'没有符合筛选条件的交易。','Deficit':'赤字','Deficit this month':'本月赤字','Below the 80% target':'低于80%目标','Approaching the 80% target':'接近80%目标','Asset pots':'资金池','Monthly limits':'月度限额','Pot names':'资金池名称','Remove':'删除','+ Add pot':'+ 添加资金池','+ Add target':'+ 添加目标','Split each account':'拆分每个账户','Rest goes to':'余额归入','Accounts counted':'计入的账户','New pot':'新资金池','No balance in this pot.':'此资金池暂无余额。','Cancel':'取消','Save':'保存','Unable to load data':'无法加载数据','Loading Wallet data…':'正在加载 Wallet 数据…','Enter an amount above 0.':'请输入大于 0 的金额。','Demo mode, all numbers are made up. Tap Logout to exit.':'演示模式，所有数字均为虚构。点击“退出登录”即可退出。','Database is not connected yet, so changes cannot be saved.':'数据库尚未连接，无法保存更改。','Monthly limit in Rupiah. Leave empty for no limit.':'以印尼盾设定每月限额，留空表示不设限。','Tap Edit limits to set monthly limits.':'点击“编辑限额”设置每月限额。','Tap Edit pots to split your balances into pots.':'点击“编辑资金池”来划分你的余额。','Tap Edit targets to add one.':'点击“编辑目标”添加目标。','Search merchant or note…':'搜索商家或备注…','Hide amounts':'隐藏金额','Show amounts':'显示金额','Refresh data from Wallet':'从 Wallet 刷新数据','Search transactions':'搜索交易','Transaction type':'交易类型','From date':'起始日期','To date':'截止日期','Pot name':'资金池名称','Target name':'目标名称','Check the ':'请检查 ','Language':'语言','Monthly asset value, linear scale starting at zero':'每月资产价值，线性刻度从零开始','Type how much of each account belongs to each pot. "Rest goes to" takes whatever is left.':'输入每个账户分配给各资金池的金额。“余额归入”会接收剩余部分。'},
 ZP=[[/^If I buy this: (.+) left, (.+) per day\.$/,(m,a,b)=>`买了之后：剩 ${a}，每天可花 ${b}。`],[/^Heaviest day: (\d+) (\w+) · (.+)$/,(m,d,mo,v)=>`花得最多的一天：${d}日 · ${v}`],[/^(.+) of total assets$/,(m,a)=>`占总资产 ${a}`],[/^Income and expenses · (\d{4})$/,(m,y)=>`收支 · ${y}年`],[/^Without (\d+) categories$/,(m,n)=>`不含 ${n} 个分类`],[/^Excluded: (.+)$/,(m,a)=>'已排除：'+a],[/^\+(\d+) pts vs\. all spending$/,(m,n)=>`比全部支出口径高 ${n} 个百分点`],[/^(Investments|Cash & bank|Crypto) (.+)$/,(m,a,b)=>({'Investments':'投资','Cash & bank':'现金与银行','Crypto':'加密货币'})[a]+' '+b],[new RegExp('^('+MR+')( \\d{2})?: (.+); select for monthly change$'),(m,a,y,v)=>`${y?'20'+y.trim()+'年':''}${mi(a)}月：${v}；点击查看月度变化`],[/^Savings rate (\d+) percent, (\d+) percent target$/,(m,a,b)=>`储蓄率 ${a}%，目标 ${b}%`],[/^Updated (.+)$/,(m,a)=>'更新于 '+a],[new RegExp('^('+MR+') (\\d{2})$'),(m,a,y)=>`20${y}年${mi(a)}月`],[new RegExp('^(\\d{1,2}) ('+MR+')$'),(m,d,a)=>`${mi(a)}月${d}日`],[new RegExp('^('+MFR+') (\\d{4})$'),(m,a,y)=>`${y}年${mi(a)}月`],[new RegExp('^('+MR+') · estimated closing value$'),(m,a)=>`${mi(a)}月 · 预计期末价值`],[new RegExp('^Change vs\\. ('+MR+')$'),(m,a)=>`较${mi(a)}月变化`],[new RegExp('^Savings rate · ('+MR+') (\\d{4}) · (\\d+)% target$'),(m,a,y,t)=>`储蓄率 · ${y}年${mi(a)}月 · 目标${t}%`],[new RegExp('^('+MR+')$'),(m,a)=>mi(a)+'月'],[/^(\d+)% TARGET$/,(m,n)=>`目标 ${n}%`],[/^(\d+)% target reached$/,(m,n)=>`已达成${n}%目标`],[/^Spent (.+) of (.+) \((.+)\)$/,(m,a,b,c)=>`已花 ${a}，预算 ${b}（${c}）`],[/^About (.+) per day for (\d+) days?, today included\.$/,(m,a,n)=>`约每天 ${a}，共 ${n} 天（含今天）。`],[/^Without (.+)$/,(m,a)=>'不含'+a],[/^Too fast (.+)$/,(m,a)=>'偏快 '+a],[/^On track (.+)$/,(m,a)=>'正常 '+a],[/^Over limit (.+)$/,(m,a)=>'已超限 '+a],[/^(\d+) found, (.+)$/,(m,n,a)=>`发现 ${n} 项，${a}`],[/^(\d+) small purchases \(50k or less\) this month$/,(m,n)=>`本月 ${n} 笔小额消费（5万以下）`],[/^by (\S+)$/,(m,a)=>'截至 '+a],[/^(\d+) records$/,(m,n)=>n+' 笔记录'],[/^(\d+) transactions · (.+) · total (.+)$/,(m,n,a,b)=>`${n} 笔交易 · ${a} · 合计 ${b}`],[/^Failed to save: (.+)$/,(m,a)=>'保存失败：'+a],[/^Refresh failed: (.+)$/,(m,a)=>'刷新失败：'+a],[/^savings rate (.+)$/,(m,a)=>'储蓄率 '+a],[/^(\d+) more categories$/,(m,n)=>`另外 ${n} 个分类`]];
 let LANG='id';try{const l=localStorage.getItem('lang');if(['zh','en','id'].includes(l))LANG=l}catch(e){}
 function trStr(s){const lead=(s.match(/^\s*/)||[''])[0],trail=(s.match(/\s*$/)||[''])[0],c=s.trim();if(!c)return s;let o=c;

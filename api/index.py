@@ -73,6 +73,9 @@ def load_plan():
 
 _dash.load_plan = load_plan
 
+import _fx
+_dash.FX = _fx.FX(kv if _dash.STORAGE else None)  # kurs ke rupiah, di-cache di Redis kalau tersambung
+
 
 def clean_plan(d):
     num = lambda v: max(0, min(int(float(v)), 10**12))
