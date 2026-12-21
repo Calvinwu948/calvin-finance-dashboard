@@ -8,6 +8,7 @@ from _plan import PLAN
 
 PASSWORD = os.environ.get("APP_PASSWORD", "")
 TOKEN = os.environ.get("WALLET_API_TOKEN", "").strip()
+SECRET = os.environ.get("SESSION_SECRET", "")  # opsional; ganti nilainya untuk mencabut semua sesi
 TZ = float(os.environ.get("TZ_OFFSET", "9"))
 KV_URL = os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL")
 KV_TOK = os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
@@ -96,7 +97,25 @@ def clean_plan(d):
 
 
 def sign(exp):
-    return hmac.new((PASSWORD + TOKEN).encode(), exp.encode(), hashlib.sha256).hexdigest()
+    return hmac.new((SECRET + PASSWORD + TOKEN).encode(), exp.encode(), hashlib.sha256).hexdigest()
+
+
+CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+       "font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+       "form-action 'self'; frame-ancestors 'none'")
+
+
+def too_many(ip):
+    """Maksimal 10 percobaan login per IP per 15 menit. Perlu KV; kalau KV mati, hanya jeda 2 detik yang berlaku."""
+    if not _dash.STORAGE:
+        return False
+    try:
+        n = int(kv("INCR", "login:" + ip))
+        if n == 1:
+            kv("EXPIRE", "login:" + ip, 900)
+        return n > 10
+    except Exception:
+        return False
 
 
 class handler(BaseHTTPRequestHandler):
@@ -105,7 +124,8 @@ class handler(BaseHTTPRequestHandler):
         self.send_response(code)
         for k, v in (("Content-Type", ctype), ("Cache-Control", "no-store"), ("X-Robots-Tag", "noindex"),
                      ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"),
-                     ("Referrer-Policy", "no-referrer"), ("Content-Length", str(len(body))), *headers):
+                     ("Referrer-Policy", "no-referrer"),
+                     ("Content-Security-Policy", CSP), ("Strict-Transport-Security", "max-age=31536000"), ("Content-Length", str(len(body))), *headers):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
@@ -139,10 +159,19 @@ class handler(BaseHTTPRequestHandler):
             if not _dash.STORAGE:
                 return self.send(503, '{"error":"Database belum tersambung"}', "application/json")
             try:
-                kv("SET", "plan", json.dumps(clean_plan(json.loads(self.body())), ensure_ascii=False))
+                new = json.dumps(clean_plan(json.loads(self.body())), ensure_ascii=False)
+                old = kv("GET", "plan")
+                if old:  # simpan 20 versi terakhir
+                    kv("LPUSH", "plan:history", old)
+                    kv("LTRIM", "plan:history", 0, 19)
+                kv("SET", "plan", new)
                 return self.send(200, '{"ok":true}', "application/json")
             except Exception as e:
-                return self.send(400, json.dumps({"error": str(e)}), "application/json")
+                print("plan error:", type(e).__name__)
+                return self.send(400, '{"error":"Gagal menyimpan"}', "application/json")
+        ip = self.headers.get("X-Forwarded-For", "?").split(",")[0].strip()[:45]
+        if too_many(ip):
+            return self.send(429, LOGIN.replace("MSG", "Terlalu banyak percobaan. Coba lagi 15 menit."))
         given = urllib.parse.parse_qs(self.body()).get("password", [""])[0]
         if len(PASSWORD) >= 12 and hmac.compare_digest(given.encode(), PASSWORD.encode()):
             exp = str(int(time.time()) + AGE)
@@ -174,11 +203,19 @@ class handler(BaseHTTPRequestHandler):
             return self.send(200, _dash.TEMPLATE)
         try:
             age = time.time() - CACHE.get("at", 0)
+            stale = False
             if age > 300 or ("refresh" in q and age > 30):  # tombol Refresh dibatasi 30 detik
-                CACHE.update(raw=[_dash.fetch("accounts", TOKEN), _dash.fetch("categories", TOKEN),
-                                  _dash.fetch_records(TOKEN)], at=time.time())
+                try:
+                    CACHE.update(raw=[_dash.fetch("accounts", TOKEN), _dash.fetch("categories", TOKEN),
+                                      _dash.fetch_records(TOKEN)], at=time.time())
+                except Exception as e:
+                    if "raw" not in CACHE:
+                        raise
+                    stale = True
+                    print("wallet error:", str(e).split(":")[0])
             data = _dash.build(*CACHE["raw"], TZ)  # dibangun ulang tiap request, jadi limit baru langsung tampil
-            data["fetched"] = CACHE["at"]
+            data.update(fetched=CACHE["at"], stale=stale)
             self.send(200, json.dumps(data), "application/json")
-        except BaseException as e:
-            self.send(500, json.dumps({"error": str(e)}), "application/json")
+        except Exception as e:
+            print("data error:", type(e).__name__, str(e).split(":")[0])
+            self.send(500, '{"error":"Gagal mengambil data. Coba lagi."}', "application/json")

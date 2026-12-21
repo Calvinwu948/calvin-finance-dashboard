@@ -34,6 +34,9 @@ def get_fx():
 BASE = "https://rest.budgetbakers.com/wallet/v1/api/"
 TRANSFER_CAT = "5c5c4e21-00c8-8000-8000-000000000000"
 # Record penyesuaian nilai aset (snapshot bulanan): dihitung di net worth, tapi bukan pemasukan/pengeluaran
+# Tandai di Wallet lewat label (atau nama kategori) persis salah satu kata ini
+LOAN_WORDS = {"pinjaman", "loan", "utang", "hutang", "piutang", "借款", "借贷", "贷款"}
+REFUND_WORDS = {"refund", "refunds", "reimburse", "reimbursement", "pengembalian", "退款", "报销"}
 ADJ_CATS = {"Kenaikan nilai aset", "Penurunan nilai aset"}
 FETCH_FROM = date(2025, 9, 1)  # data Wallet mulai Okt 2025, tidak perlu tarik lebih jauh
 STORAGE = False  # diisi api/index.py kalau database tersambung
@@ -49,14 +52,14 @@ def fetch(path, token, extra=None):
         q = urllib.parse.urlencode([("limit", 100), ("offset", offset)] + list(extra or []))
         req = urllib.request.Request(f"{BASE}{path}?{q}", headers={
             "Authorization": f"Bearer {token}", "Accept": "application/json"})
-        for _ in range(8):
+        for _ in range(4):
             try:
                 with urllib.request.urlopen(req, timeout=30) as r:
                     d = json.load(r)
                 break
             except urllib.error.HTTPError as e:
                 if e.code in (409, 429):  # sync awal / rate limit: tunggu lalu ulang
-                    time.sleep(5 if e.code == 409 else 30)
+                    time.sleep(5 if e.code == 409 else 10)  # total tunggu dibatasi
                     continue
                 raise RuntimeError(f"HTTP {e.code} on /{path}: {e.read()[:200].decode(errors='ignore')}")
         else:
@@ -157,7 +160,7 @@ def plan_data(R, accounts, now, plan=None):
     plan = plan or load_plan()
     cur = now.year * 12 + now.month
     share = now.day / monthrange(now.year, now.month)[1]
-    ex = [r for r in R if not r["tr"] and r["v"] < 0]
+    ex = [r for r in R if not r["tr"] and (r["v"] < 0 or r["rf"])]
     mk = lambda r: r["d"].year * 12 + r["d"].month
     this = [r for r in ex if mk(r) == cur]
     spent = defaultdict(float)
@@ -167,6 +170,7 @@ def plan_data(R, accounts, now, plan=None):
     budgets = []
     for name, limit in plan.get("budgets", {}).items():
         v = sum(x for c, x in spent.items() if c == name or c.startswith(name + "·"))
+        v = max(v, 0)
         if limit > 0 or v > 0:
             budgets.append(dict(name=name, limit=limit, spent=v, pace=share))
     budgets.sort(key=lambda b: (-(b["spent"] / b["limit"] if b["limit"] > 0 else 0), -b["spent"]))
@@ -186,7 +190,7 @@ def plan_data(R, accounts, now, plan=None):
             extra = v - avg * share
             if avg > 0 and v > avg * share * 1.25 and extra >= 20000:
                 leaks.append(dict(name=c, why=f"Running above the {len(past)}-month average pace", v=extra))
-        small = [-r["v"] for r in this if r["cat"] == c and -r["v"] <= 50000]
+        small = [-r["v"] for r in this if r["cat"] == c and 0 < -r["v"] <= 50000]
         if len(small) >= 4:
             leaks.append(dict(name=c, why=f"{len(small)} small purchases (50k or less) this month", v=sum(small)))
     leaks.sort(key=lambda x: -x["v"])
@@ -265,10 +269,14 @@ def build(accs, cats, recs, tz, plan=None):
         cname = cmap.get(cid) or cobj.get("name")
         tr = bool(r.get("transfer")) or cid == TRANSFER_CAT or cname in ADJ_CATS
         labs = {(l.get("name") or "").lower() for l in (r.get("labels") or [])}
+        names = labs | {(cname or "").lower()}
+        loan = not tr and bool(names & LOAN_WORDS)  # bukan arus kas, tetap memengaruhi saldo
+        rf = not tr and not loan and vo > 0 and bool(names & REFUND_WORDS)  # mengurangi pengeluaran
+        tr = tr or loan
         card = kmap.get(cid) or str(cobj.get("cardinality") or "").lower()
         if card in ("need", "must"): labs.add("need")
         elif card == "want": labs.add("want")
-        R.append(dict(id=r.get("id") or f"{r['accountId']}:{r['recordDate']}:{vo}", v=v, vn=vn, vo=vo, ccy=c,
+        R.append(dict(loan=loan, rf=rf, id=r.get("id") or f"{r['accountId']}:{r['recordDate']}:{vo}", v=v, vn=vn, vo=vo, ccy=c,
                       rt=(v / vo if vo else rate_on(c, d.date())), d=d, tr=tr,
                       acc=r["accountId"], cat=cmap.get(cid) or cobj.get("name") or "Uncategorized",
                       who=r.get("counterParty") or r.get("note") or cmap.get(cid, "?"),
@@ -316,7 +324,7 @@ def build(accs, cats, recs, tz, plan=None):
     for r in R:
         if r["tr"]: continue
         k = (r["d"].year, r["d"].month)
-        if r["v"] > 0: inc[k] += r["v"]
+        if r["v"] > 0 and not r["rf"]: inc[k] += r["v"]
         else: exp[k] += -r["v"]
     monthly = [dict(l=ML[m - 1], inc=inc[(y, m)], exp=exp[(y, m)]) for (y, m) in months]
 
@@ -326,7 +334,7 @@ def build(accs, cats, recs, tz, plan=None):
     in_ex = lambda c: any(c == n or c.startswith(n + "·") for n in savex)
     exx = defaultdict(float)
     for r in R:
-        if not r["tr"] and r["v"] < 0 and in_ex(r["cat"]):
+        if not r["tr"] and (r["v"] < 0 or r["rf"]) and in_ex(r["cat"]):
             exx[(r["d"].year, r["d"].month)] += -r["v"]
 
     ys = sorted({k[0] for k, v in list(inc.items()) + list(exp.items()) if v > 0})
@@ -339,11 +347,11 @@ def build(accs, cats, recs, tz, plan=None):
     pdays = monthrange(*prev_k)[1]
     cd, pd = [0.0] * ndays, [0.0] * pdays
     for r in R:
-        if r["tr"] or r["v"] >= 0: continue
+        if r["tr"] or (r["v"] >= 0 and not r["rf"]): continue
         k, a = (r["d"].year, r["d"].month), -r["v"]
         if k == cur_k:
             cx[r["cat"]] += a; acc_x[aname[r["acc"]]] += a; who[r["who"]] += a; cd[r["d"].day - 1] += a
-            tops.append(dict(d=f"{r['d'].day} {ML[r['d'].month-1]}", n=r["who"], c=r["cat"], v=a))
+            if a > 0: tops.append(dict(d=f"{r['d'].day} {ML[r['d'].month-1]}", n=r["who"], c=r["cat"], v=a))
             if r["labs"] & NEED: nw["need"] += a
             elif r["labs"] & WANT: nw["want"] += a
             else: nw["other"] += a
@@ -352,7 +360,7 @@ def build(accs, cats, recs, tz, plan=None):
     cum = lambda xs, n: [sum(xs[:i + 1]) for i in range(n)]
     today = now.day
     I, E = inc[cur_k], exp[cur_k]
-    pn = networth[-2]["v"]
+    pn = networth[-2]["v"] if len(networth) > 1 else None  # None = belum ada pembanding
     start_i = min(SAVINGS_START[0] * 12 + SAVINGS_START[1] - 1, cy * 12 + cm - 1)
     rate_months = []
     for i in range(start_i, cy * 12 + cm):
@@ -369,7 +377,7 @@ def build(accs, cats, recs, tz, plan=None):
         updated=now.strftime("%d/%m/%Y %H:%M"), total=total, prevTotal=pn, networth=networth,
         accounts=accounts, kinds=[dict(name=k, value=v) for k, v in kinds.items()],
         inc=I, exp=E, rate=rate, rates=rate_months, savex=savex, years=ys, monthlyY=monthly_y, monthly=monthly,
-        cats=[dict(name=k, v=v, p=px.get(k, 0)) for k, v in sorted(cx.items(), key=lambda x: -x[1])],
+        cats=[dict(name=k, v=v, p=px.get(k, 0)) for k, v in sorted(cx.items(), key=lambda x: -x[1]) if v > 0],
         prevOnly=[dict(name=k, v=0, p=v) for k, v in px.items() if k not in cx],
         cum=cum(cd, today), prevCum=cum(pd, pdays), days=ndays, today=today,
         avg=E / max(today, 1), proj=E / max(today, 1) * ndays,
@@ -378,8 +386,8 @@ def build(accs, cats, recs, tz, plan=None):
         needwant=dict(nw) if (nw["need"] or nw["want"]) else None,
         who=[dict(name=k, value=v) for k, v in sorted(who.items(), key=lambda x: -x[1])[:6]],
         expenses=[dict(id=r["id"], date=r["d"].date().isoformat(), name=r["who"], category=r["cat"],
-                       account=aname[r["acc"]], note=r["note"], amount=abs(r["v"]),
-                       type="transfer" if r["tr"] else "income" if r["v"] > 0 else "expense",
+                       account=aname[r["acc"]], note=r["note"], amount=-abs(r["v"]) if r["rf"] else abs(r["v"]),
+                       type="loan" if r["loan"] else "refund" if r["rf"] else "adjustment" if r["cat"] in ADJ_CATS else "transfer" if r["tr"] else "income" if r["v"] > 0 else "expense",
                        **({"ccy": r["ccy"], "orig": abs(r["vo"]), "rate": r["rt"]} if r["ccy"] != cur else {}))
                   for r in sorted(R, key=lambda x: x["d"], reverse=True)],
         fx=dict(base=cur, rates={c: rate_now(c) for c in sorted(foreign) if c not in missing}, missing=missing,
@@ -696,6 +704,8 @@ body:has(#pm){overflow:hidden}
 #dtl li i{font-style:normal;font-size:20px;width:40px;height:40px;flex:none;display:grid;place-items:center;border-radius:12px;background:var(--sep)}
 #dtl li div{flex:1;min-width:0;overflow-wrap:anywhere}#dtl small{display:block;color:var(--tx2);font-size:12px}#dtl li span{text-align:right;white-space:nowrap;font-weight:600}
 @media(max-width:520px){#dtl{align-items:flex-end;padding:0}#dtl .dbox{border-radius:22px 22px 0 0;padding-bottom:calc(20px + env(safe-area-inset-bottom))}}
+.tabs{grid-template-columns:repeat(4,1fr)}.tabs::before{width:calc(25% - 1.5px)}.tabs button{font-size:13px;min-width:0}
+.g.ledger{order:-1}.g[hidden]{display:none!important}.pos{display:flex;gap:12px;justify-content:space-between;flex-wrap:wrap}.pos small{display:block;color:var(--tx2);font-size:12px}.pos.acc{flex-wrap:nowrap;align-items:center;padding:10px 0;border-top:1px solid var(--sep)}
 </style></head><body>
 <div class="mesh"></div>
 <div class="bar"><div class="in"><b>Finance</b><div style="display:flex;align-items:center;gap:12px"><span id="upd"></span><button class="ib sqb" id="sq" aria-label="Search transactions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button><span class="lgw"><button class="ib" id="lg" aria-haspopup="menu" aria-expanded="false" aria-label="Language"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.9 5.7 3.9 9s-1.3 6.3-3.9 9c-2.6-2.7-3.9-5.7-3.9-9S9.4 5.7 12 3z"/></svg><span data-notr></span></button><div id="lgm" role="menu" hidden data-notr><button role="menuitemradio" data-lang="zh"><b>中文</b><small>全中文 · Full Mandarin</small></button><button role="menuitemradio" data-lang="en"><b>English</b><small>Full English</small></button><button role="menuitemradio" data-lang="id"><b>English + Indonesia</b><small>English menus, Indonesian names</small></button></div></span><button class="ib" id="hd"></button><a class="ib" id="lo" href="/logout" aria-label="Logout" style="display:none;text-decoration:none"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>Logout</a><button class="ib" id="rf" aria-label="Refresh data from Wallet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>Refresh</button></div></div></div>
@@ -703,7 +713,7 @@ body:has(#pm){overflow:hidden}
 <div id="tip"></div>
 <div id="cmdk" hidden role="dialog" aria-modal="true" aria-label="Search transactions"><div><input id="cmdq" type="search" placeholder="Search transactions…" aria-label="Search transactions" autocomplete="off"><div class="rs" id="cmdr"></div></div></div>
 <script>
-let TAB='left',DM=null,LT='expense',LOPEN=false,D,N=0,first=true,HIDE=true,ledgerPage=0,NW_SELECTED=null,SR_SELECTED=null,SR_EX=false,SR_SHOW=null,SR_RAF=0;const PAGE_SIZE=50,SAVINGS_TARGET=.8;try{SR_EX=localStorage.getItem('srx')==='1'}catch(e){}try{HIDE=localStorage.getItem('hide')!=='0'}catch(e){}
+let TAB=['budget','tx','wealth'].includes(location.hash.slice(1))?location.hash.slice(1):'home',DM=null,LT='expense',LOPEN=false,D,N=0,first=true,HIDE=true,ledgerPage=0,NW_SELECTED=null,SR_SELECTED=null,SR_EX=false,SR_SHOW=null,SR_RAF=0;const PAGE_SIZE=50,SAVINGS_TARGET=.8;try{SR_EX=localStorage.getItem('srx')==='1'}catch(e){}try{HIDE=localStorage.getItem('hide')!=='0'}catch(e){}
 const $=s=>document.querySelector(s);
 const idr=n=>HIDE?'\u2063Rp 8.888.888\u2063':new Intl.NumberFormat('id-ID',{style:'currency',currency:D.cur,maximumFractionDigits:0}).format(n);
 const sh=n=>{if(HIDE)return'\u20638,8 jt\u2063';const a=Math.abs(n),s=n<0?'−':'',f=x=>x.toFixed(1).replace('.',',').replace(',0','');return a>=1e9?s+f(a/1e9)+' M':a>=1e6?s+f(a/1e6)+' jt':a>=1e3?s+Math.round(a/1e3)+' rb':s+Math.round(a)};
@@ -808,8 +818,13 @@ function planMarkup(){const P=D.plan,
  return `<section class="g s12"><div class="top"><h2>Budget control, this month</h2><button class="ib" data-edit="limits">Edit limits</button></div>${P.budgets.length?(bud?`<div class="bud">${bud}</div>`:'<p class="empty">Nothing is over limit or running fast.</p>')+(rest.length?`<details class="budmore"><summary>${rest.length} more categories</summary><div class="bud">${rest.map(bcell).join('')}</div></details>`:''):'<p class="empty">Tap Edit limits to set monthly limits.</p>'}</section><section class="g s12 slim">${leak}</section>`}
 let PLT='';
 
-const TABS=['left','all'];
-function tabs(){return `<div class="tabs" role="tablist" style="--i:${TABS.indexOf(TAB)}">${[['left','Left to spend'],['all','Overview']].map(([k,l])=>`<button role="tab" aria-selected="${TAB===k}" data-tab="${k}" class="${TAB===k?'on':''}">${l}</button>`).join('')}</div>${D.demo?'<p class="hint">Demo mode, all numbers are made up. Tap Logout to exit.</p>':''}`}
+const TABS=['home','budget','tx','wealth'];
+const TABN=()=>[['home',L2('Summary','概览')],['budget',L2('Budget','预算')],['tx',L2('Transactions','流水')],['wealth',L2('Wealth','资产')]];
+const tabOf=e=>e.dataset.p||(e.matches('.ledger')?'tx':e.querySelector('#mb,.dbars,#xb,[data-edit=limits]')?'budget':e.querySelector('#alloc,[data-edit=targets]')?'wealth':'home');
+const sumBal=f=>D.accounts.filter(f).reduce((a,b)=>a+b.value,0);
+const posHtml=()=>`<section class="g s12" data-p="home"><div class="pos">${[[L2('Assets','总资产'),sumBal(a=>a.value>0)],[L2('Debt','负债'),-sumBal(a=>a.value<0)],[L2('Liquid cash','流动资金'),sumBal(a=>a.value>0&&a.kind==='Cash & bank')]].map(([l,v])=>`<div><small>${l}</small><b>${idr(v)}</b></div>`).join('')}</div></section>`;
+const accHtml=()=>`<section class="g s12" data-p="wealth"><h2>${L2('Accounts','账户')}</h2>${D.accounts.map(a=>`<div class="pos acc"><div><span>${esc(a.name)}</span><small>${esc(a.value<0?L2('Debt','负债'):a.kind)}</small></div><b>${idr(a.value)}</b></div>`).join('')}</section>`;
+function tabs(){return `<div class="tabs" role="tablist" style="--i:${TABS.indexOf(TAB)}">${TABN().map(([k,l])=>`<button role="tab" aria-selected="${TAB===k}" data-tab="${k}" class="${TAB===k?'on':''}">${l}</button>`).join('')}</div>${D.demo?'<p class="hint">Demo mode, all numbers are made up. Tap Logout to exit.</p>':''}`}
 const fmtN=v=>v?new Intl.NumberFormat('id-ID').format(v):'';
 const moodOf=(lim,spent)=>{const p=lim?spent/lim:0,pace=D.today/D.days;return !lim?'ok':(p>=1||(p>=.9&&pace<.85))?'bad':p>pace+.1?'warn':'ok'};
 const MOODC={ok:'var(--ok)',warn:'var(--wn)',bad:'var(--bd)'},MOODT={ok:'On track',warn:'Too fast',bad:'Critical'};
@@ -824,6 +839,8 @@ function tkPreview(){const tk=$('#tk');if(!tk)return;const lim=+tk.dataset.lim,l
  tkSet(l2,lim);$('#tkd').textContent=pdText(l2,days);
  $('#buyr').textContent=!x?'':l2<0?'This puts you over the monthly budget.':`If I buy this: ${idr(l2)} left, ${idr(l2/days)} per day.`}
 function applyMood(){let m='ok';if(D){const lim=(D.demo&&DM!=null?DM:D.plan.raw.monthly)||0;m=moodOf(lim,D.exp)}document.body.dataset.mood=m}
+function limHint(lim){const s=D.plan.budgets.reduce((a,b)=>a+(b.limit||0),0);if(!lim||!s)return'';
+ return s>lim?`<p class="hint" style="color:var(--neg)">⚠️ ${L2('Category limits exceed the monthly budget by','分类限额超出每月预算')} ${idr(s-lim)}</p>`:`<p class="hint">${L2('Not yet allocated to a category:','尚未分配到分类：')} ${idr(lim-s)}</p>`}
 function leftHtml(){const lim=(D.demo&&DM!=null?DM:D.plan.raw.monthly)||0,left=lim-D.exp,days=D.days-D.today+1,p=lim?D.exp/lim:0,mood=moodOf(lim,D.exp),
  daily=D.cum.map((v,i)=>v-(i?D.cum[i-1]:0)),mxv=Math.max(...daily,1),mxi=daily.indexOf(Math.max(...daily)),mon=D.month.split(' ')[0],
  bars=Array.from({length:D.days},(_,i)=>i<daily.length?`<i class="${daily[i]>0?'f':''}${i===mxi&&daily[i]>0?' mx':''}${i===daily.length-1?' td':''}" style="height:${Math.max(daily[i]/mxv*100,3)}%" data-day="${i+1}" data-tip="${esc(`<small>${i+1} ${mon}</small><b>${idr(daily[i])}</b>`)}"></i>`:'<i></i>').join('');
@@ -831,41 +848,41 @@ function leftHtml(){const lim=(D.demo&&DM!=null?DM:D.plan.raw.monthly)||0,left=l
  ${lim?`<div class="tank"><div class="tk" id="tk" data-lim="${lim}" data-left="${left}" data-days="${days}">${tankSvg()}<div class="tkn"><strong id="tkv">${idr(Math.max(left,0))}</strong><small id="tkl">${left<0?'over budget':'left to spend'}</small></div></div>
  <div class="tkinfo"><span class="st" id="tks" style="background:${MOODC[mood]}">${MOODT[mood]}</span><p>Spent ${idr(D.exp)} of ${idr(lim)} (${pc(p)})</p><p id="tkd">${left>0?pdText(left,days):'Nothing left for this month.'}</p>
  <div class="buy"><label for="buy">Kalau gua beli ini…</label><input id="buy" inputmode="numeric" placeholder="1.500.000" autocomplete="off"></div><p class="hint" id="buyr" aria-live="polite"></p></div></div>`:`<p class="empty">Set one total for the month to see the tank. Spent so far: ${idr(D.exp)}</p>`}
- <div class="bf" id="mbf"${lim?' hidden':''}><input id="mb" inputmode="numeric" aria-label="Monthly budget" value="${HIDE?'':fmtN(lim)}" placeholder="18.000.000"><button class="ib" id="mbs">Save budget</button></div><p id="mberr" style="color:var(--neg);font-size:13px"></p></section>
+ <div class="bf" id="mbf"${lim?' hidden':''}><input id="mb" inputmode="numeric" aria-label="Monthly budget" value="${HIDE?'':fmtN(lim)}" placeholder="18.000.000"><button class="ib" id="mbs">Save budget</button></div>${limHint(lim)}<p id="mberr" style="color:var(--neg);font-size:13px"></p></section>
  ${lim?`<section class="g s12"><h2>Daily spending</h2><div class="dbars">${bars}</div><div class="dax"><span>1</span><span>${D.days}</span></div>${daily[mxi]>0?`<p class="hint">Heaviest day: ${mxi+1} ${mon} · ${idr(daily[mxi])}</p>`:''}</section>`:''}</div>`}
 async function saveMonthly(){const v=num($('#mb').value);if(!v)return $('#mberr').textContent='Enter an amount above 0.';
  if(D.demo){DM=v;return render()}
  try{const r=await fetch('/api/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...D.plan.raw,monthly:v})});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);await load(false)}catch(e){$('#mberr').textContent='Failed to save: '+e.message}}
 function render(){
  applyMood();
- if(TAB==='left'){$('#app').innerHTML=tabs()+leftHtml();tkInit();return}
+ const budgetSec=leftHtml().replace(/^[\s\S]*?<div class="grid">/,'').replace(/<\/div>\s*$/,'');
  const dlt=D.total-D.prevTotal,dp=D.prevTotal?dlt/Math.abs(D.prevTotal):0,
  cats=D.cats.concat(D.prevOnly).sort((a,b)=>Math.max(b.v,b.p)-Math.max(a.v,a.p)).slice(0,7),cm=Math.max(...cats.map(c=>c.v),1),
  nwt=D.needwant?Object.values(D.needwant).reduce((a,b)=>a+b,0):0,nwv=k=>(D.needwant&&D.needwant[k])||0,
  kinds=topN(D.kinds,4),dir=dlt>=0?'up':'dn',sg=dlt>=0?'+':'−';
- $('#upd').textContent='Updated '+new Date(D.fetched*1000).toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
+ $('#upd').textContent=(D.stale?L2('Old data, last updated ','旧数据，更新于 '):'Updated ')+new Date(D.fetched*1000).toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
  const PM=planMarkup();
- $('#app').innerHTML=tabs()+`<div class="hd"><h1>Overview</h1><p>${D.month}</p></div><div class="grid">
-<section class="g s8"><div class="top"><h2>Total assets</h2><div class="seg" id="seg">${[3,6,12,0].map(n=>`<button data-n="${n}" class="${n==N?'on':''}">${n?n+' mo':'All'}</button>`).join('')}</div></div>
+ $('#app').innerHTML=tabs()+`<div class="hd"><h1>${TABN()[TABS.indexOf(TAB)][1]}</h1><p>${D.month}</p></div><div class="grid">${budgetSec}
+<section class="g s8"><div class="top"><h2>Net worth</h2><div class="seg" id="seg">${[3,6,12,0].map(n=>`<button data-n="${n}" class="${n==N?'on':''}">${n?n+' mo':'All'}</button>`).join('')}</div></div>
  <div class="big" id="bn">${idr(D.total)}</div>
- <div class="sub"><span class="chip ${dir}">${dlt>=0?'▲':'▼'} ${HIDE?'':sg+sh(Math.abs(dlt))+' · '}${sg}${pc(Math.abs(dp))}</span><span>vs. previous month-end</span></div>${fxNote()}<div id="nw">${area(N)}</div></section>
-<section class="g s4">${srShell()}</section>${PLT}
+ <div class="sub">${D.prevTotal==null?`<span>${L2('No earlier month to compare yet','暂无上月数据可比较')}</span>`:`<span class="chip ${dir}">${dlt>=0?'▲':'▼'} ${HIDE?'':sg+sh(Math.abs(dlt))+' · '}${sg}${pc(Math.abs(dp))}</span><span>vs. previous month-end</span>`}</div>${D.fx&&D.fx.missing&&D.fx.missing.length?`<p class="hint" style="color:var(--neg)">⚠️ ${L2('Net worth is incomplete, no rate for','净资产不完整，缺少汇率：')} ${esc(D.fx.missing.join(', '))}</p>`:''}${fxNote()}${D.fx&&Object.keys(D.fx.rates||{}).length?`<p class="hint">${L2('Past months are estimates using today’s exchange rates.','过去月份按今日汇率估算。')}</p>`:''}<div id="nw">${area(N)}</div></section>
+<section class="g s4">${srShell()}</section>${posHtml()}${PLT}${accHtml()}
 <section class="g s12"><div class="top"><h2>Asset allocation</h2><button class="ib" data-edit="pots">Edit pots</button></div><div id="alloc">${alHtml()}</div></section>
 <section class="g s12"><h2>Expense breakdown · this month</h2><div id="xb">${D.cats.length?xbHtml():'<p class="empty">No expenses this month.</p>'}</div></section>
 <section class="g s12"><div id="ie">${ieHtml()}</div></section>
-<section class="g s6"><h2>Largest expenses · this month</h2>${D.tops.map(t=>`<div class="tx"><span>${esc(t.d)}</span><div><span class="${HIDE?'blr':''}">${esc(t.n)}</span><p>${esc(t.c)}</p></div><b>${idr(t.v)}</b></div>`).join('')||'<p class="empty">No transactions this month.</p>'}</section>
-<section class="g s6"><h2>Spending this month</h2><h3>By account</h3>${D.byAcc.length?donut(topN(D.byAcc,6),[sh(D.exp),'this month']):'<p class="empty">No data available.</p>'}<h3>${D.needwant?'Needs and wants':'Top merchants'}</h3>${D.needwant?`<div class="nw"><u style="width:${nwv('need')/nwt*100}%;background:#2F8CFF"></u><u style="width:${nwv('want')/nwt*100}%;background:#A78BFA"></u><u style="width:${nwv('other')/nwt*100}%;background:var(--track)"></u></div><ul class="leg">${[['Needs','need','#2F8CFF'],['Wants','want','#A78BFA'],['Unlabeled','other','#5B6478']].map(([a,k,c])=>`<li><i style="background:${c}"></i><span>${a}</span><b>${pc(nwv(k)/nwt)}</b><em>${sh(nwv(k))}</em></li>`).join('')}</ul>`:`<ul class="leg">${D.who.map((w,i)=>`<li><i style="background:${PAL[i]}"></i><span>${esc(w.name)}</span><b></b><em>${sh(w.value)}</em></li>`).join('')}</ul>`}</section>
+<section class="g s12" data-p="tx"><h2>Largest expenses · this month</h2>${D.tops.map(t=>`<div class="tx"><span>${esc(t.d)}</span><div><span class="${HIDE?'blr':''}">${esc(t.n)}</span><p>${esc(t.c)}</p></div><b>${idr(t.v)}</b></div>`).join('')||'<p class="empty">No transactions this month.</p>'}</section>
+<section class="g s12" data-p="budget"><h2>Spending this month</h2><h3>By account</h3>${D.byAcc.length?donut(topN(D.byAcc,6),[sh(D.exp),'this month']):'<p class="empty">No data available.</p>'}<h3>${D.needwant?'Needs and wants':'Top merchants'}</h3>${D.needwant?`<div class="nw"><u style="width:${nwv('need')/nwt*100}%;background:#2F8CFF"></u><u style="width:${nwv('want')/nwt*100}%;background:#A78BFA"></u><u style="width:${nwv('other')/nwt*100}%;background:var(--track)"></u></div><ul class="leg">${[['Needs','need','#2F8CFF'],['Wants','want','#A78BFA'],['Unlabeled','other','#5B6478']].map(([a,k,c])=>`<li><i style="background:${c}"></i><span>${a}</span><b>${pc(nwv(k)/nwt)}</b><em>${sh(nwv(k))}</em></li>`).join('')}</ul>`:`<ul class="leg">${D.who.map((w,i)=>`<li><i style="background:${PAL[i]}"></i><span>${esc(w.name)}</span><b></b><em>${sh(w.value)}</em></li>`).join('')}</ul>`}</section>
 ${PM}
 <section class="g s12 ledger"><details id="ldet"${LOPEN?' open':''}><summary><h2>All transactions</h2><span>${D.expenses.length.toLocaleString('en-US')} records</span><em>View ›</em></summary><div class="filters"><select id="ltype" aria-label="Transaction type">${[['expense','Expenses'],['income','Income'],['transfer','Transfers & adjustments'],['all','All types']].map(([v,l])=>`<option value="${v}"${v===LT?' selected':''}>${l}</option>`).join('')}</select><input id="lfq" type="search" placeholder="Search merchant or note…" aria-label="Search transactions"><input id="lfrom" type="date" aria-label="From date"><input id="lto" type="date" aria-label="To date"><select id="lcat"><option value="">All categories</option>${D.ledgerCategories.map(x=>`<option value="${esc(x)}">${esc(x)}</option>`).join('')}</select><select id="lacc"><option value="">All accounts</option>${D.expenseAccounts.map(x=>`<option value="${esc(x)}">${esc(x)}</option>`).join('')}</select></div><div id="ledgerbody"></div></details></section></div>`;
- bindLedger();renderLedger();cancelAnimationFrame(SR_RAF);{const v=srView();if(first)SR_SHOW=v.map(x=>({...x,v:x.v==null?null:0,exp:0,ex:0}));else SR_SHOW=v;renderSavings();if(first)srTo(v,true)}$('#ldet').ontoggle=e=>{LOPEN=e.target.open};
+ document.querySelectorAll('#app .grid>section').forEach(e=>e.hidden=tabOf(e)!==TAB);if(TAB==='tx')$('#ldet').open=true;tkInit();bindLedger();renderLedger();cancelAnimationFrame(SR_RAF);{const v=srView();if(first)SR_SHOW=v.map(x=>({...x,v:x.v==null?null:0,exp:0,ex:0}));else SR_SHOW=v;renderSavings();if(first)srTo(v,true)}$('#ldet').ontoggle=e=>{LOPEN=e.target.open};
  $('#seg').onclick=e=>{if(e.target.dataset.n===undefined)return;const n=+e.target.dataset.n;N=n;$('#nw').innerHTML=area(N);[...$('#seg').children].forEach(b=>b.classList.toggle('on',+b.dataset.n===N))};
  if((first||ROLL)&&!HIDE&&!CALM())odo($('#bn'),idr(D.total));ROLL=false;celebrate();
  first=false}
 
-function filteredExpenses(){const q=$('#lfq').value.trim().toLocaleLowerCase(),from=$('#lfrom').value,to=$('#lto').value,cat=$('#lcat').value,acc=$('#lacc').value;return D.expenses.filter(x=>(!q||`${x.name} ${x.note} ${x.category} ${x.account}`.toLocaleLowerCase().includes(q))&&(!from||x.date>=from)&&(!to||x.date<=to)&&(!cat||x.category===cat)&&(!acc||x.account===acc)&&(LT==='all'||x.type===LT))}
+function filteredExpenses(){const q=$('#lfq').value.trim().toLocaleLowerCase(),from=$('#lfrom').value,to=$('#lto').value,cat=$('#lcat').value,acc=$('#lacc').value;return D.expenses.filter(x=>(!q||`${x.name} ${x.note} ${x.category} ${x.account}`.toLocaleLowerCase().includes(q))&&(!from||x.date>=from)&&(!to||x.date<=to)&&(!cat||x.category===cat)&&(!acc||x.account===acc)&&(LT==='all'||(x.type==="adjustment"||x.type==="loan"?"transfer":x.type==="refund"?"expense":x.type)===LT))}
 function fxo(x){if(HIDE)return'\u2063'+x.ccy+' 8.888\u2063';return x.ccy+' '+new Intl.NumberFormat('en-US',{maximumFractionDigits:x.orig<1?8:2}).format(x.orig)}
 function fxNote(){const f=D.fx;if(!f)return'';const k=Object.keys(f.rates||{}),p=[];if(k.length)p.push(`<span>Converted to IDR</span> <span>${esc(k.join(', '))}</span>`+(f.asof?` <span>· rates</span> <span>${esc(f.asof)}</span>`:''));if(f.approx)p.push('<span>Some transactions use the rate of the nearest available day.</span>');if(f.pending)p.push('<span>Some historical rates are still loading, refresh in a moment.</span>');if(f.missing&&f.missing.length)p.push(`<span class="dn">No rate for</span> <span class="dn">${esc(f.missing.join(', '))}</span><span class="dn">: excluded.</span>`);return p.length?`<p class="hint" id="fxn">${p.join(' · ')}</p>`:''}
-function renderLedger(){const rows=filteredExpenses(),pages=Math.max(1,Math.ceil(rows.length/PAGE_SIZE));ledgerPage=Math.min(ledgerPage,pages-1);const start=ledgerPage*PAGE_SIZE,shown=rows.slice(start,start+PAGE_SIZE);$('#ledgerbody').innerHTML=`<div class="ledgerbar"><span>${rows.length.toLocaleString('en-US')} transactions · ${rows.length?`${start+1}–${Math.min(start+PAGE_SIZE,rows.length)}`:'0'}${LT!=='all'&&rows.length?' · total '+idr(rows.reduce((s,x)=>s+x.amount,0)):''}</span><div class="pages"><button id="lprev" ${ledgerPage===0?'disabled':''}>Previous</button><span>${ledgerPage+1}/${pages}</span><button id="lnext" ${ledgerPage>=pages-1?'disabled':''}>Next</button><button id="lexport">Download CSV</button></div></div>${shown.length?`<div class="ledgerrows"><div class="ledgerhead"><span>Date</span><span>Transaction</span><span>Category</span><span>Account</span><span>Amount</span></div>${shown.map(x=>`<div class="ledgerrow"><span class="lmeta">${esc(x.date)}</span><span class="${HIDE?'blr':''}"><i class="ic" aria-hidden="true">${ico(x)}</i> ${esc(x.name)}${x.note&&x.note!==x.name?`<small>${esc(x.note)}</small>`:''}</span><span class="lcat">${esc(x.category)}</span><span>${esc(x.account)}</span><b class="${x.type==='income'?'up':''}">${x.type==='income'?'+':''}${idr(x.amount)}${x.ccy?`<small>${fxo(x)}</small>`:''}</b></div>`).join('')}</div>`:'<p class="empty">No transactions match these filters.</p>'}`;$('#lprev').onclick=()=>{ledgerPage--;renderLedger()};$('#lnext').onclick=()=>{ledgerPage++;renderLedger()};$('#lexport').onclick=()=>downloadExpenses(rows)}
+function renderLedger(){const rows=filteredExpenses(),pages=Math.max(1,Math.ceil(rows.length/PAGE_SIZE));ledgerPage=Math.min(ledgerPage,pages-1);const start=ledgerPage*PAGE_SIZE,shown=rows.slice(start,start+PAGE_SIZE);$('#ledgerbody').innerHTML=`<div class="ledgerbar"><span>${rows.length.toLocaleString('en-US')} transactions · ${rows.length?`${start+1}–${Math.min(start+PAGE_SIZE,rows.length)}`:'0'}${LT!=='all'&&rows.length?' · total '+idr(rows.reduce((s,x)=>s+x.amount,0)):''}</span><div class="pages"><button id="lprev" ${ledgerPage===0?'disabled':''}>Previous</button><span>${ledgerPage+1}/${pages}</span><button id="lnext" ${ledgerPage>=pages-1?'disabled':''}>Next</button><button id="lexport">Download CSV</button></div></div>${shown.length?`<div class="ledgerrows"><div class="ledgerhead"><span>Date</span><span>Transaction</span><span>Category</span><span>Account</span><span>Amount</span></div>${shown.map(x=>`<div class="ledgerrow"><span class="lmeta">${esc(x.date)}</span><span class="${HIDE?'blr':''}"><i class="ic" aria-hidden="true">${ico(x)}</i> ${esc(x.name)}${x.note&&x.note!==x.name?`<small>${esc(x.note)}</small>`:''}</span><span class="lcat">${esc(x.category)}${x.type==='refund'?' · Refund':x.type==='loan'?' · Loan':''}</span><span>${esc(x.account)}</span><b class="${x.type==='income'?'up':''}">${x.type==='income'?'+':''}${idr(x.amount)}${x.ccy?`<small>${fxo(x)}</small>`:''}</b></div>`).join('')}</div>`:'<p class="empty">No transactions match these filters.</p>'}`;$('#lprev').onclick=()=>{ledgerPage--;renderLedger()};$('#lnext').onclick=()=>{ledgerPage++;renderLedger()};$('#lexport').onclick=()=>downloadExpenses(rows)}
 function bindLedger(){['lfq','lfrom','lto','lcat','lacc','ltype'].forEach(id=>$('#'+id).addEventListener(id==='lfq'?'input':'change',()=>{if(id==='ltype')LT=$('#ltype').value;ledgerPage=0;renderLedger()}))}
 function downloadExpenses(rows){const cell=(v,isText=false)=>{let s=String(v??'');if(isText&&/^\s*[=+\-@]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'},csv=['Date,Merchant,Category,Account,Note,Type,Amount,Original amount,Currency,Rate to IDR',...rows.map(x=>[x.date,x.name,x.category,x.account,x.note,x.type,x.amount,x.orig??'',x.ccy??'',x.rate??''].map((v,i)=>cell(v,i<6)).join(','))].join('\r\n'),blob=new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='expense-history.csv';a.click();URL.revokeObjectURL(url)}
 
@@ -922,7 +939,7 @@ function openCmd(){const m=$('#cmdk');m.hidden=false;const q=$('#cmdq');q.value=
 function closeCmd(){$('#cmdk').hidden=true}
 function cmdRes(){if(!D)return;const q=$('#cmdq').value.trim().toLocaleLowerCase(),rows=D.expenses.filter(x=>!q||`${x.name} ${x.note} ${x.category} ${x.account}`.toLocaleLowerCase().includes(q)).slice(0,30);
  $('#cmdr').innerHTML=rows.length?rows.map(x=>`<div class="rr"><span>${esc(x.date.slice(5))}</span><div><span class="${HIDE?'blr':''}">${esc(x.name)}</span><small>${esc(x.category)} · ${esc(x.account)}</small></div><b class="${x.type==='income'?'up':''}">${x.type==='income'?'+':''}${idr(x.amount)}</b></div>`).join(''):'<p class="empty">No transactions match these filters.</p>'}
-function cmdGo(){const q=$('#cmdq').value.trim();closeCmd();if(TAB!=='all'){TAB='all';render()}LT='all';$('#ltype').value='all';$('#lfq').value=q;$('#lcat').value='';ledgerPage=0;$('#ldet').open=true;LOPEN=true;renderLedger();$('#ldet').scrollIntoView({behavior:CALM()?'auto':'smooth',block:'start'})}
+function cmdGo(){const q=$('#cmdq').value.trim();closeCmd();if(TAB!=='tx'){TAB='tx';render()}LT='all';$('#ltype').value='all';$('#lfq').value=q;$('#lcat').value='';ledgerPage=0;$('#ldet').open=true;LOPEN=true;renderLedger();$('#ldet').scrollIntoView({behavior:CALM()?'auto':'smooth',block:'start'})}
 $('#cmdq').addEventListener('input',cmdRes);
 $('#cmdk').addEventListener('click',e=>{if(e.target.id==='cmdk')closeCmd()});
 document.addEventListener('keydown',e=>{
@@ -955,7 +972,7 @@ document.addEventListener('click',e=>{const s=e.target.closest&&e.target.closest
 document.addEventListener('keydown',e=>{if(e.key!=='Enter'&&e.key!==' ')return;const s=e.target.closest&&e.target.closest('#xb [data-cat]');if(s){e.preventDefault();setXF(XF===s.dataset.cat?null:s.dataset.cat)}});
 document.addEventListener('input',e=>{const t=e.target;if(t.dataset&&t.dataset.slide!==undefined){const v=+t.value,i=t.dataset.slide;$('#sv'+i).textContent=idr(v);$('#se'+i).textContent=etaOf(+t.dataset.left,v);return}if(t.id==='mb'||t.id==='buy'||(t.closest&&t.closest('#pm')&&t.getAttribute('inputmode')==='numeric')){const v=num(t.value);t.value=v?fmtN(v):''}if(t.id==='buy')tkPreview()});
 document.addEventListener('click',e=>{const t=e.target.closest&&e.target.closest('button');if(!t)return;
- if(t.dataset.tab){const o=TAB;if(t.dataset.tab===o){scrollTo({top:0,behavior:CALM()?'auto':'smooth'});return}if(navigator.vibrate)try{navigator.vibrate(6)}catch(e){}TAB=t.dataset.tab;render();scrollTo(0,0);const el=$('.tabs');if(el&&o!==TAB){el.style.setProperty('--i',TABS.indexOf(o));el.offsetWidth;el.style.setProperty('--i',TABS.indexOf(TAB))}}else if(t.id==='mbs')saveMonthly();else if(t.id==='mbe'){const f=$('#mbf'),o=f.hidden;f.hidden=!o;t.setAttribute('aria-expanded',o);if(o)$('#mb').focus()}
+ if(t.dataset.tab){const o=TAB;if(t.dataset.tab===o){scrollTo({top:0,behavior:CALM()?'auto':'smooth'});return}if(navigator.vibrate)try{navigator.vibrate(6)}catch(e){}TAB=t.dataset.tab;history.replaceState(null,'','#'+TAB);render();scrollTo(0,0);const el=$('.tabs');if(el&&o!==TAB){el.style.setProperty('--i',TABS.indexOf(o));el.offsetWidth;el.style.setProperty('--i',TABS.indexOf(TAB))}}else if(t.id==='mbs')saveMonthly();else if(t.id==='mbe'){const f=$('#mbf'),o=f.hidden;f.hidden=!o;t.setAttribute('aria-expanded',o);if(o)$('#mb').focus()}
  else if(t.dataset.srx!==undefined)setSrx(t.dataset.srx==='1');
  else if(t.hasAttribute('data-edit')){MODE=t.dataset.edit;const r=D.plan.raw;PL={x:[...(D.savex||[])],b:{...r.budgets},t:JSON.parse(JSON.stringify(r.targets||[])),p:JSON.parse(JSON.stringify((r.pots&&r.pots.length)?r.pots:['Dana darurat','Liquid harian','Investasi'].map(n=>({name:n,accounts:[],amounts:{}}))))};planModal()}
  else if(t.dataset.yr!==undefined){YR=+t.dataset.yr;$('#ie').innerHTML=ieHtml()}else if(t.dataset.alv!==undefined){AV=+t.dataset.alv;try{localStorage.setItem('alv',AV)}catch(e){}$('#alloc').innerHTML=alHtml()}else if(t.dataset.al!==undefined){AL=+t.dataset.al;$('#alloc').innerHTML=alHtml()}else if(t.dataset.xf!==undefined){setXF(null)}else if(t.dataset.xb!==undefined){XB=+t.dataset.xb;$('#xb').innerHTML=xbHtml()}else if(t.id==='ppadd'){readPlan();PL.p.push({name:'',accounts:[],amounts:{}});planModal()}else if(t.dataset.pdel!==undefined){readPlan();PL.p.splice(+t.dataset.pdel,1);planModal()}else if(t.id==='padd'){readPlan();PL.t.push({name:'',amount:0,deadline:'',accounts:[]});planModal()}
@@ -1006,7 +1023,7 @@ const ICONS=[
 ['💊',/药|医|健康|\b(obat|apotek|dokter|klinik|vitamin)\b/],['📚',/书|学|课|考试|\b(buku|kuliah|kursus|ukt|hsk|tocfl)\b/],
 ['🧻',/日用|\b(tisu|deterjen|alfamart|indomaret)\b/],['🏠',/家用|房|住|水电|\b(kos|sewa|listrik|rumah)\b/],
 ['💸',/汇款|转账|手续费|\b(transfer|admin|fee)\b/],['💰',/工资|收入|\b(gaji|salary)\b/]];
-function ico(x){for(const t of [x.name+' '+(x.note||''),x.category||'']){const l=t.toLowerCase(),h=ICONS.find(r=>r[1].test(l));if(h)return h[0]}return x.type==='income'?'💰':x.type==='transfer'?'🔁':'🛒'}
+function ico(x){if(x.type==='refund')return'↩️';if(x.type==='loan')return'🤝';for(const t of [x.name+' '+(x.note||''),x.category||'']){const l=t.toLowerCase(),h=ICONS.find(r=>r[1].test(l));if(h)return h[0]}return x.type==='income'?'💰':x.type==='transfer'?'🔁':'🛒'}
 let DTL_BACK=null;
 const L2=(en,zh)=>LANG==='zh'?zh:en;
 function dtlClose(){const m=$('#dtl');if(!m)return;m.remove();if(DTL_BACK&&DTL_BACK.isConnected)DTL_BACK.focus()}
@@ -1020,17 +1037,17 @@ function dtlOpen(title,total,stats,rows,showDate){
 const monthKey=()=>D.updated.slice(6,10)+'-'+D.updated.slice(3,5);
 const sum=r=>r.reduce((s,x)=>s+x.amount,0);
 function dayDetail(n){
-  const key=monthKey()+'-'+String(n).padStart(2,'0'),r=D.expenses.filter(x=>x.type==='expense'&&x.date===key),t=sum(r);
+  const key=monthKey()+'-'+String(n).padStart(2,'0'),r=D.expenses.filter(x=>(x.type==='expense'||x.type==='refund')&&x.date===key),t=sum(r);
   const avg=D.exp/Math.max(D.today,1),big=[...r].sort((a,b)=>b.amount-a.amount)[0];
-  let st=`${r.length} ${L2('transactions','笔交易')}`;
-  if(t&&avg)st+=` · ${(t/avg).toFixed(1)}× ${L2('your daily average','日均支出')}`;
-  if(big&&r.length>1)st+=`<br>${L2('Largest','最大一笔')}: ${esc(big.name)} (${pc(big.amount/t)})`;
+  let st=`${r.length} ${L2(r.length===1?'transaction':'transactions','笔交易')}`;
+  if(t&&avg)st+=` · ${t/avg<.1?'<0.1':(t/avg).toFixed(1)}× ${L2('your daily average','日均支出')}`;
+  if(big&&big.amount>0&&t>0&&r.length>1)st+=`<br>${L2('Largest','最大一笔')}: ${esc(big.name)} (${pc(big.amount/t)})`;
   dtlOpen(n+' '+D.month,t,st,r,false);
 }
 function budDetail(name){
   const b=D.plan.budgets.find(z=>z.name===name);if(!b)return;
-  const r=D.expenses.filter(x=>x.type==='expense'&&x.date.startsWith(monthKey())&&(x.category===name||x.category.startsWith(name+'·')));
-  let st=`${r.length} ${L2('transactions','笔交易')}`;
+  const r=D.expenses.filter(x=>(x.type==='expense'||x.type==='refund')&&x.date.startsWith(monthKey())&&(x.category===name||x.category.startsWith(name+'·')));
+  let st=`${r.length} ${L2(r.length===1?'transaction':'transactions','笔交易')}`;
   if(b.limit)st+=` · ${L2('limit','限额')} ${idr(b.limit)} · ${b.spent>b.limit?L2('over by','超出'):L2('left','剩余')} ${idr(Math.abs(b.limit-b.spent))}`;
   dtlOpen(name,b.spent,st,r,true);
 }
