@@ -54,4 +54,7 @@ def data(tz):
             for _i in range(n):
                 add(rnd.choice(["BCA", "Bank Jago", "iwip"]), -avg * rnd.uniform(.6, 1.4),
                     rnd.randint(1, days), cat, rnd.choice(names))
+    # contoh utang & piutang
+    for amt, day, name in [(-1_500_000, 3, "Andi"), (500_000, 12, "Andi"), (-750_000, 8, "Rina"), (2_000_000, 5, "Budi")]:
+        recs.append(rec("BCA", amt, now.year, now.month, min(day, now.day), "请客", name, ["pinjaman"]))
     return accs, cats, recs

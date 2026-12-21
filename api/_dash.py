@@ -37,6 +37,9 @@ TRANSFER_CAT = "5c5c4e21-00c8-8000-8000-000000000000"
 # Tandai di Wallet lewat label (atau nama kategori) persis salah satu kata ini
 LOAN_WORDS = {"pinjaman", "loan", "utang", "hutang", "piutang", "借款", "借贷", "贷款"}
 REFUND_WORDS = {"refund", "refunds", "reimburse", "reimbursement", "pengembalian", "退款", "报销"}
+PAYLATER = re.compile(r"pay\s?later|\bspay|kredivo|akulaku", re.I)
+BAYAR = re.compile(r"bayar|tagihan|cicil|lunas|pelunasan|还款", re.I)
+PIUTANG_AKUN = re.compile(r"piutang|应收", re.I)
 ADJ_CATS = {"Kenaikan nilai aset", "Penurunan nilai aset"}
 FETCH_FROM = date(2025, 9, 1)  # data Wallet mulai Okt 2025, tidak perlu tarik lebih jauh
 STORAGE = False  # diisi api/index.py kalau database tersambung
@@ -271,6 +274,11 @@ def build(accs, cats, recs, tz, plan=None):
         labs = {(l.get("name") or "").lower() for l in (r.get("labels") or [])}
         names = labs | {(cname or "").lower()}
         loan = not tr and bool(names & LOAN_WORDS)  # bukan arus kas, tetap memengaruhi saldo
+        # belanja pakai paylater = pengeluaran biasa, bukan pinjaman (walau kategorinya "utang")
+        if loan and vo < 0:
+            teks = " ".join([r.get("counterParty") or "", r.get("note") or "", *labs])
+            if PAYLATER.search(aname[r["accountId"]]) or (PAYLATER.search(teks) and not BAYAR.search(teks)):
+                loan = False
         rf = not tr and not loan and vo > 0 and bool(names & REFUND_WORDS)  # mengurangi pengeluaran
         tr = tr or loan
         card = kmap.get(cid) or str(cobj.get("cardinality") or "").lower()
@@ -280,6 +288,7 @@ def build(accs, cats, recs, tz, plan=None):
                       rt=(v / vo if vo else rate_on(c, d.date())), d=d, tr=tr,
                       acc=r["accountId"], cat=cmap.get(cid) or cobj.get("name") or "Uncategorized",
                       who=r.get("counterParty") or r.get("note") or cmap.get(cid, "?"),
+                      orang=(r.get("counterParty") or r.get("note") or "").strip(),
                       note=r.get("note") or "", labs=labs))
 
     def bal(a):
@@ -297,6 +306,24 @@ def build(accs, cats, recs, tz, plan=None):
     accounts = sorted([dict(name=a["name"], value=bal(a), kind=kind(a)) for a in use.values()], key=lambda x: -x["value"])
     kinds = defaultdict(float)
     for a in accounts: kinds[a["kind"]] += a["value"]
+
+    # utang & piutang: pinjaman dijumlahkan per nama. Uang keluar > masuk = dia utang ke kita, sebaliknya kita yang utang
+    akun_piutang = {a["name"] for a in accounts if a["value"] > 0 and PIUTANG_AKUN.search(a["name"])}
+    orang = defaultdict(list)
+    for r in sorted(R, key=lambda x: x["d"]):
+        if r["loan"] and aname[r["acc"]] not in akun_piutang:
+            orang[r["orang"].casefold()].append(r)
+    piutang = [dict(name=a["name"], amount=a["value"], akun=True, items=[]) for a in accounts if a["name"] in akun_piutang]
+    utang = [dict(name=a["name"], amount=-a["value"], akun=True, items=[]) for a in accounts if a["value"] <= -1]
+    for rs in orang.values():
+        net = sum(r["v"] for r in rs)
+        if abs(net) < 1:  # sudah lunas
+            continue
+        (piutang if net < 0 else utang).append(dict(
+            name=rs[-1]["orang"], amount=abs(net), akun=False,
+            items=[dict(date=r["d"].date().isoformat(), v=r["v"], account=aname[r["acc"]],
+                        note=r["note"] if r["note"] != r["orang"] else "") for r in reversed(rs)]))
+    debts = dict(piutang=sorted(piutang, key=lambda x: -x["amount"]), utang=sorted(utang, key=lambda x: -x["amount"]))
 
     def madd(y, m, k):
         i = y * 12 + m - 1 + k
@@ -375,7 +402,7 @@ def build(accs, cats, recs, tz, plan=None):
         plan=plan_data(R, accounts, now, plan),
         cur=cur, month=f"{['January','February','March','April','May','June','July','August','September','October','November','December'][cm-1]} {cy}",
         updated=now.strftime("%d/%m/%Y %H:%M"), total=total, prevTotal=pn, networth=networth,
-        accounts=accounts, kinds=[dict(name=k, value=v) for k, v in kinds.items()],
+        debts=debts, accounts=accounts, kinds=[dict(name=k, value=v) for k, v in kinds.items()],
         inc=I, exp=E, rate=rate, rates=rate_months, savex=savex, years=ys, monthlyY=monthly_y, monthly=monthly,
         cats=[dict(name=k, v=v, p=px.get(k, 0)) for k, v in sorted(cx.items(), key=lambda x: -x[1]) if v > 0],
         prevOnly=[dict(name=k, v=0, p=v) for k, v in px.items() if k not in cx],
@@ -705,7 +732,7 @@ body:has(#pm){overflow:hidden}
 #dtl li div{flex:1;min-width:0;overflow-wrap:anywhere}#dtl small{display:block;color:var(--tx2);font-size:12px}#dtl li span{text-align:right;white-space:nowrap;font-weight:600}
 @media(max-width:520px){#dtl{align-items:flex-end;padding:0}#dtl .dbox{border-radius:22px 22px 0 0;padding-bottom:calc(20px + env(safe-area-inset-bottom))}}
 .tabs{grid-template-columns:repeat(4,1fr)}.tabs::before{width:calc(25% - 1.5px)}.tabs button{font-size:13px;min-width:0}
-.g.ledger{order:-1}.g[hidden]{display:none!important}.pos{display:flex;gap:12px;justify-content:space-between;flex-wrap:wrap}.pos small{display:block;color:var(--tx2);font-size:12px}.pos.acc{flex-wrap:nowrap;align-items:center;padding:10px 0;border-top:1px solid var(--sep)}
+.dg{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:24px}.dg strong{display:block;font-size:22px;margin:4px 0 8px}.dr{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--sep)}.dg summary{cursor:pointer;list-style:none}.dg small{display:block;color:var(--tx2);font-size:12px}.dg b{white-space:nowrap}.dg ul{list-style:none;padding:0 0 8px 12px;margin:0}.dg li{display:flex;justify-content:space-between;gap:12px;padding:6px 0;font-size:13px}.g.ledger{order:-1}.g[hidden]{display:none!important}.pos{display:flex;gap:12px;justify-content:space-between;flex-wrap:wrap}.pos small{display:block;color:var(--tx2);font-size:12px}.pos.acc{flex-wrap:nowrap;align-items:center;padding:10px 0;border-top:1px solid var(--sep)}
 </style></head><body>
 <div class="mesh"></div>
 <div class="bar"><div class="in"><b>Finance</b><div style="display:flex;align-items:center;gap:12px"><span id="upd"></span><button class="ib sqb" id="sq" aria-label="Search transactions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button><span class="lgw"><button class="ib" id="lg" aria-haspopup="menu" aria-expanded="false" aria-label="Language"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.9 5.7 3.9 9s-1.3 6.3-3.9 9c-2.6-2.7-3.9-5.7-3.9-9S9.4 5.7 12 3z"/></svg><span data-notr></span></button><div id="lgm" role="menu" hidden data-notr><button role="menuitemradio" data-lang="zh"><b>中文</b><small>全中文 · Full Mandarin</small></button><button role="menuitemradio" data-lang="en"><b>English</b><small>Full English</small></button><button role="menuitemradio" data-lang="id"><b>English + Indonesia</b><small>English menus, Indonesian names</small></button></div></span><button class="ib" id="hd"></button><a class="ib" id="lo" href="/logout" aria-label="Logout" style="display:none;text-decoration:none"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>Logout</a><button class="ib" id="rf" aria-label="Refresh data from Wallet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>Refresh</button></div></div></div>
@@ -823,6 +850,13 @@ const TABN=()=>[['home',L2('Summary','概览')],['budget',L2('Budget','预算')]
 const tabOf=e=>e.dataset.p||(e.matches('.ledger')?'tx':e.querySelector('#mb,.dbars,#xb,[data-edit=limits]')?'budget':e.querySelector('#alloc,[data-edit=targets]')?'wealth':'home');
 const sumBal=f=>D.accounts.filter(f).reduce((a,b)=>a+b.value,0);
 const posHtml=()=>`<section class="g s12" data-p="home"><div class="pos">${[[L2('Assets','总资产'),sumBal(a=>a.value>0)],[L2('Debt','负债'),-sumBal(a=>a.value<0)],[L2('Liquid cash','流动资金'),sumBal(a=>a.value>0&&a.kind==='Cash & bank')]].map(([l,v])=>`<div><small>${l}</small><b>${idr(v)}</b></div>`).join('')}</div></section>`;
+const debtHtml=()=>{const d=D.debts;if(!d||!(d.piutang.length||d.utang.length))return'';
+ const blur=HIDE?'blr':'',tgl=s=>s.slice(8)+'/'+s.slice(5,7)+'/'+s.slice(0,4);
+ const row=(x,piu)=>{const nm=`<span class="${blur}">${esc(x.name||L2('No name','未填写姓名'))}</span>`,amt=`<b class="${piu?'up':'dn'}">${idr(x.amount)}</b>`;
+  if(x.akun)return `<div class="dr"><div>${nm}<small>${L2('Account balance','账户余额')}</small></div>${amt}</div>`;
+  return `<details><summary class="dr"><div>${nm}<small>${x.items.length} ${L2('records · tap for details','条记录 · 点击查看')}</small></div>${amt}</summary><ul>${x.items.map(i=>`<li><div>${i.v<0?L2('Money out','支出'):L2('Money in','收入')} · ${tgl(i.date)}<small class="${blur}">${esc([i.account,i.note].filter(Boolean).join(' · '))}</small></div><span>${idr(Math.abs(i.v))}</span></li>`).join('')}</ul></details>`};
+ const col=(judul,ket,list,piu)=>`<div><h3>${judul}</h3><p class="hint">${ket}</p><strong>${idr(list.reduce((s,x)=>s+x.amount,0))}</strong>${list.map(x=>row(x,piu)).join('')||`<p class="empty">${L2('Nothing outstanding.','没有未结清款项。')}</p>`}</div>`;
+ return `<section class="g s12" data-p="home" data-notr><h2>${L2('Utang & piutang','借贷明细')}</h2><div class="dg">${col('Piutang',L2('Who owes you','别人欠你'),d.piutang,true)}${col('Utang',L2('What you owe','你欠别人'),d.utang,false)}</div></section>`};
 const accHtml=()=>`<section class="g s12" data-p="wealth"><h2>${L2('Accounts','账户')}</h2>${D.accounts.map(a=>`<div class="pos acc"><div><span>${esc(a.name)}</span><small>${esc(a.value<0?L2('Debt','负债'):a.kind)}</small></div><b>${idr(a.value)}</b></div>`).join('')}</section>`;
 function tabs(){return `<div class="tabs" role="tablist" style="--i:${TABS.indexOf(TAB)}">${TABN().map(([k,l])=>`<button role="tab" aria-selected="${TAB===k}" data-tab="${k}" class="${TAB===k?'on':''}">${l}</button>`).join('')}</div>${D.demo?'<p class="hint">Demo mode, all numbers are made up. Tap Logout to exit.</p>':''}`}
 const fmtN=v=>v?new Intl.NumberFormat('id-ID').format(v):'';
@@ -866,7 +900,7 @@ function render(){
 <section class="g s8"><div class="top"><h2>Net worth</h2><div class="seg" id="seg">${[3,6,12,0].map(n=>`<button data-n="${n}" class="${n==N?'on':''}">${n?n+' mo':'All'}</button>`).join('')}</div></div>
  <div class="big" id="bn">${idr(D.total)}</div>
  <div class="sub">${D.prevTotal==null?`<span>${L2('No earlier month to compare yet','暂无上月数据可比较')}</span>`:`<span class="chip ${dir}">${dlt>=0?'▲':'▼'} ${HIDE?'':sg+sh(Math.abs(dlt))+' · '}${sg}${pc(Math.abs(dp))}</span><span>vs. previous month-end</span>`}</div>${D.fx&&D.fx.missing&&D.fx.missing.length?`<p class="hint" style="color:var(--neg)">⚠️ ${L2('Net worth is incomplete, no rate for','净资产不完整，缺少汇率：')} ${esc(D.fx.missing.join(', '))}</p>`:''}${fxNote()}${D.fx&&Object.keys(D.fx.rates||{}).length?`<p class="hint">${L2('Past months are estimates using today’s exchange rates.','过去月份按今日汇率估算。')}</p>`:''}<div id="nw">${area(N)}</div></section>
-<section class="g s4">${srShell()}</section>${posHtml()}${PLT}${accHtml()}
+<section class="g s4">${srShell()}</section>${posHtml()}${debtHtml()}${PLT}${accHtml()}
 <section class="g s12"><div class="top"><h2>Asset allocation</h2><button class="ib" data-edit="pots">Edit pots</button></div><div id="alloc">${alHtml()}</div></section>
 <section class="g s12"><h2>Expense breakdown · this month</h2><div id="xb">${D.cats.length?xbHtml():'<p class="empty">No expenses this month.</p>'}</div></section>
 <section class="g s12"><div id="ie">${ieHtml()}</div></section>
