@@ -66,7 +66,9 @@ def load_plan():
         try:
             v = kv("GET", "plan")
             if v:
-                return json.loads(v)
+                d = json.loads(v)
+                d.setdefault("debts", PLAN["debts"])  # plan lama belum punya daftar utang
+                return d
         except Exception:
             pass
     return PLAN
@@ -91,6 +93,8 @@ def clean_plan(d):
     pots = [dict(name=str(x["name"])[:60], accounts=[str(a)[:60] for a in x.get("accounts", [])][:30],
                  amounts={str(k)[:60]: num(v) for k, v in list(x.get("amounts", {}).items())[:30]}) for x in list(d.get("pots", []))[:8]]
     out = dict(budgets=b, targets=t, pots=pots, monthly=num(d.get("monthly", 0)))
+    out["debts"] = [dict(type="utang" if x.get("type") == "utang" else "piutang", name=str(x["name"])[:60],
+                         amount=num(x["amount"]), note=str(x.get("note", ""))[:80]) for x in list(d.get("debts", []))[:60]]
     if isinstance(d.get("savex"), list):  # daftar kosong = tidak ada yang dikeluarkan
         out["savex"] = list(dict.fromkeys(str(a)[:60] for a in d["savex"]))[:40]
     return out
@@ -147,7 +151,7 @@ class handler(BaseHTTPRequestHandler):
         return "demo=1" in [p.strip() for p in self.headers.get("Cookie", "").split(";")]
 
     def body(self):
-        return self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 20000)).decode()
+        return self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 40000)).decode()
 
     def do_POST(self):
         path, _ = self.route()
